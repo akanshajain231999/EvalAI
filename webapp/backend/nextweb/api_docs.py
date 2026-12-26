@@ -213,6 +213,9 @@ READS = {
 }
 WRITES = {
     "public.contact": {201: MESSAGE},
+    "public.username": {
+        200: obj(available={**FLAG, "nullable": True}, message=TEXT)
+    },
     "control.request_approval": {200: obj(requested=FLAG)},
     "control.preferences": {200: SETTING},
     "assets.change_file": {200: obj(updated=FLAG)},
@@ -262,6 +265,7 @@ FILE_REQUESTS = {
     ),
 }
 REQUESTS = {
+    "public.username": obj(username=TEXT),
     "control.preferences": obj(
         challenge=OBJ,
         revision=TEXT,

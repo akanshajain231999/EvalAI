@@ -1,5 +1,6 @@
 """Public contact persists via EvalAI's serializer with local-only notification capture."""
 
+from dj_rest_auth.registration.views import RegisterView
 from django.conf import settings
 from django.core.mail import send_mail
 from django.db import transaction
@@ -53,6 +54,32 @@ def contact(request):
     return Response(
         {"message": "Message saved in the local outbox."}, status=201
     )
+
+
+class UsernameThrottle(UserRateThrottle):
+    scope = "username_check"
+    rate = "30/min"
+
+
+@api_view(["POST"])
+@permission_classes([AllowAny])
+@throttle_classes([UsernameThrottle])
+def username(request):
+    """Say whether a new account can have this username, by sign-up's own rules."""
+    name = str(require_mapping(request.data).get("username", ""))
+    if "@" in name:
+        # Some usernames are email addresses. Do not reveal who has an account.
+        return Response({"available": None, "message": ""})
+    form = RegisterView.serializer_class(data={"username": name})
+    form.is_valid()
+    error = next(iter(form.errors.get("username", [])), None)
+    if error is None:
+        return Response({"available": True, "message": ""})
+    message = {
+        "username_taken": "This username is taken. Try another one.",
+        "invalid": "Use only letters, numbers or @ . _ + -",
+    }.get(error.code, str(error))
+    return Response({"available": False, "message": message})
 
 
 @api_view(["GET"])

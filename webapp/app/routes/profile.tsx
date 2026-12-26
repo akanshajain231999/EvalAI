@@ -16,7 +16,7 @@ import {
 import { download } from '../lib/files';
 import { AuthRequired, Workspace } from '../ui/shell';
 import { Dialog, Failure } from '../ui/common';
-import { Password } from '../ui/password';
+import { NewPassword, Password } from '../ui/password';
 import Missing from './missing';
 import './profile.css';
 
@@ -433,8 +433,11 @@ function Security({ username, disable }: { username: string; disable: boolean })
         <>
           <h2>Change password</h2>
           <Password label="Current password" name="old_password" current />
-          <Password label="New password" name="new_password1" />
-          <Password label="Confirm new password" name="new_password2" />
+          <NewPassword
+            names={['new_password1', 'new_password2']}
+            label="New password"
+            confirm="Confirm new password"
+          />
         </>
       )}
       {action.error && <Failure error={action.error} />}

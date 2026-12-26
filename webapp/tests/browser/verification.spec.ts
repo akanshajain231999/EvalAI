@@ -56,6 +56,54 @@ test('signup, mail confirmation, remembered destination and account recovery', a
   await click('Sign in');
   await expect(page).toHaveURL(/web\/challenges\/list$/);
 });
+test('sign-up checks the username while it is typed', async ({ page }) => {
+  await page.goto('/auth/signup');
+  await page.getByRole('button', { name: 'Decline', exact: true }).click();
+  const name = page.getByLabel('Username', { exact: true });
+  await expect(name).toHaveAccessibleDescription(/^At least 3 characters/);
+  await name.pressSequentially('participant_1');
+  await expect(name).toHaveAccessibleDescription('This username is taken. Try another one.');
+  await expect(name).toHaveAttribute('aria-invalid', 'true');
+  // The browser stops the form at this field, so nothing is sent.
+  await page.getByLabel('Email', { exact: true }).fill('taken@example.test');
+  const password = randomBytes(20).toString('base64url');
+  await page.getByLabel('Password', { exact: true }).fill(password);
+  await page.getByLabel('Confirm password', { exact: true }).fill(password);
+  await page.getByRole('button', { name: 'Create account', exact: true }).click();
+  await expect(name).toBeFocused();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await name.pressSequentially('-' + randomBytes(4).toString('hex'));
+  await expect(name).toHaveAccessibleDescription('This username is available.');
+  await expect(name).toHaveAttribute('aria-invalid', 'false');
+  await name.fill('two words');
+  await expect(name).toHaveAccessibleDescription(/^Use only letters, numbers/);
+});
+test('sign-up says whether the two passwords match', async ({ page }) => {
+  await page.goto('/auth/signup');
+  await page.getByRole('button', { name: 'Decline', exact: true }).click();
+  const field = (text: string) => page.getByLabel(text, { exact: true });
+  const again = field('Confirm password');
+  const password = randomBytes(12).toString('hex');
+  await expect(again).toHaveAccessibleDescription('Type the same password again.');
+  await field('Password').fill(password);
+  // Part of the right password is not a mistake yet.
+  await again.pressSequentially(password.slice(0, 5));
+  await expect(again).toHaveAccessibleDescription('Type the same password again.');
+  await again.pressSequentially('z');
+  await expect(again).toHaveAccessibleDescription('The passwords do not match.');
+  await field('Username').fill('flow-' + password);
+  await field('Email').fill(password + '@example.test');
+  await page.getByRole('button', { name: 'Create account', exact: true }).click();
+  await expect(again).toBeFocused();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await again.fill(password);
+  await expect(again).toHaveAccessibleDescription('The passwords match.');
+  await field('Password').fill(password + '1');
+  await expect(again).toHaveAccessibleDescription('Type the same password again.');
+  await field('Password').fill('short');
+  await again.fill('short');
+  await expect(again).toHaveAccessibleDescription('Use at least 8 characters.');
+});
 test('changing an address is pending until verified and the new credential works until deactivation', async ({
   page,
 }) => {

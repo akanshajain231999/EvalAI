@@ -5,7 +5,7 @@ from functools import wraps
 
 from accounts.permissions import HasVerifiedEmail
 from allauth.account.models import EmailAddress
-from challenges.models import Challenge
+from challenges.models import Challenge, ChallengePhaseSplit
 from django.http import Http404
 from django.shortcuts import get_object_or_404
 from hosts.models import ChallengeHost
@@ -104,6 +104,13 @@ def visible_challenge(user, cid, lock=False):
     ):
         raise Http404
     return challenge, privileged
+
+
+def results_withheld(phase_id):
+    """A results file can hold the scores of a leaderboard that is for hosts only."""
+    return ChallengePhaseSplit.objects.filter(
+        challenge_phase_id=phase_id, visibility=ChallengePhaseSplit.HOST
+    ).exists()
 
 
 def is_host(user, challenge):

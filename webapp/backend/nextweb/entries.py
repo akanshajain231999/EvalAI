@@ -25,6 +25,7 @@ from .access import (
     is_host,
     member_api,
     registered_team,
+    results_withheld,
     strict_bool,
 )
 from .control import record
@@ -86,6 +87,12 @@ def downloadable(entry, host, kind):
         and kind in {"stdout_file", "stderr_file"}
     ):
         raise PermissionDenied("Logs are unavailable for this phase.")
+    if (
+        not host
+        and kind == "submission_result_file"
+        and results_withheld(entry.challenge_phase_id)
+    ):
+        raise PermissionDenied("Only hosts can see results in this phase.")
     item = getattr(entry, kind, None)
     if not item:
         raise Http404

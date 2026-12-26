@@ -56,7 +56,7 @@ allow(
 allow('GET', 'analytics/challenges/:id/download_all_participants/', 'output');
 allow('GET', 'next/(?:verified|index)/');
 allow('GET PATCH', 'next/notifications/');
-allow('POST', 'next/contact/');
+allow('POST', 'next/(?:contact|username)/');
 allow('GET', 'next/submission-files/', 'submission field bucket key');
 const c = 'next/challenges/:id/';
 allow('GET', c + '(?:schedule|activity|cover|teams/counts|entries/counts)/');

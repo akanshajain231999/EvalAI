@@ -30,7 +30,7 @@ test('team, method, ID and status combine in host history and selected-column JS
     expect.arrayContaining([expect.objectContaining({ metric: 'score' })]),
   );
   expect(data[0]).not.toHaveProperty('participant_team_members_email_ids');
-  await page.getByRole('button', { name: 'Inspect #' + id }).click();
+  await page.getByRole('button', { name: 'View details of #' + id }).click();
   await expect(modal.getByRole('heading', { name: 'Scores' })).toBeVisible();
   await expect(modal.getByRole('button', { name: /Make public|Make private/ })).toHaveCount(0);
   await modal.getByRole('button', { name: /^(Flag submission|Remove flag)$/ }).click();
@@ -58,7 +58,7 @@ test('participants can inspect their own scores and export the filtered CSV', as
   await signIn(page, 'participant_1', challenge + 'my-submission');
   await page.getByPlaceholder('Filter by method').fill('v2');
   await expect(page.locator('tbody tr')).toHaveCount(1);
-  await page.getByRole('button', { name: /Inspect #/ }).click();
+  await page.getByRole('button', { name: /View details of #/ }).click();
   const modal = page.getByRole('dialog');
   await expect(modal.getByRole('heading', { name: 'Scores' })).toBeVisible();
   await expect(modal.getByRole('button', { name: /Flag submission|Remove flag/ })).toHaveCount(0);

@@ -1,5 +1,5 @@
 import { Heading, PageMeta } from '../ui/heading';
-import { type ReactNode, useState, useSyncExternalStore } from 'react';
+import { useRef, useEffect, type ReactNode, useState, useSyncExternalStore } from 'react';
 import { Link, type LoaderFunctionArgs } from 'react-router';
 import {
   ArrowRight,
@@ -54,6 +54,23 @@ function Carousel({ community = false }: { community?: boolean }) {
   );
   const [choice, stop] = useState<boolean | null>(null);
   const paused = choice ?? still;
+  // Browsers miss lazy images that a moving row brings into view, so load the
+  // whole section once the visitor is near it.
+  const section = useRef<HTMLDivElement>(null);
+  const [near, arrive] = useState(false);
+  useEffect(() => {
+    const watch = new IntersectionObserver(
+      ([entry]) => {
+        if (!entry?.isIntersecting) return;
+        arrive(true);
+        watch.disconnect();
+      },
+      { rootMargin: '800px' },
+    );
+    watch.observe(section.current!);
+    return () => watch.disconnect();
+  }, []);
+  const loading = near ? 'eager' : 'lazy';
   const title = community ? 'community stories' : 'organization logos';
   // Without motion, visitors scroll sideways instead.
   const scroll = still && paused;
@@ -73,7 +90,7 @@ function Carousel({ community = false }: { community?: boolean }) {
     </div>
   );
   return (
-    <div className={community ? 'stories' : 'partners'}>
+    <div className={community ? 'stories' : 'partners'} ref={section}>
       <div className="between">
         {community ? (
           <h2>From the EvalAI community</h2>
@@ -94,7 +111,7 @@ function Carousel({ community = false }: { community?: boolean }) {
             0,
             stories.map((item) => (
               <article key={item.event}>
-                <img src={'/' + item.image} alt={item.company} loading="lazy" />
+                <img src={'/' + item.image} alt={item.company} loading={loading} />
                 <blockquote>“{item.quote}”</blockquote>
                 <div className="row wrap">
                   {item.metrics.map((v) => (
@@ -118,7 +135,7 @@ function Carousel({ community = false }: { community?: boolean }) {
                   alt={name}
                   width={width}
                   height={height}
-                  loading="lazy"
+                  loading={loading}
                 />
               )),
             ),

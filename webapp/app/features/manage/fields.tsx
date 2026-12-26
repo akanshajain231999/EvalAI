@@ -233,13 +233,16 @@ export function Metrics({
             onChange={(e) => set({ visibility: Number(e.target.value) })}
           >
             <option value="3">Public</option>
-            <option value="2">Submission owner and hosts</option>
+            <option value="2">Submitting team and hosts</option>
             <option value="1">Hosts only</option>
           </select>
+          {s.visibility === 1 && (
+            <small>Teams can’t see these scores or download any results file in this phase.</small>
+          )}
         </label>
         <Toggle
           label="Show scores"
-          note="Turn off for rank-only results and exports."
+          note="Turn off to show ranks without scores. This changes the leaderboard only."
           value={s.show_scores_on_leaderboard}
           change={(v) => set({ show_scores_on_leaderboard: v })}
         />

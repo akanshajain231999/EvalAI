@@ -16,7 +16,8 @@ import {
 } from '../lib/api';
 import { Header } from '../ui/shell';
 import { Failure, Loading } from '../ui/common';
-import { Password } from '../ui/password';
+import { NewPassword, Password } from '../ui/password';
+import { NewUsername } from '../ui/username';
 import Missing from './missing';
 import './auth.css';
 
@@ -181,16 +182,11 @@ function AuthForm() {
             <>
               <p>{intro}</p>
               <form onSubmit={submit} className="stack" key={pathname}>
-                {(signup || login) && (
+                {signup && <NewUsername />}
+                {login && (
                   <label>
                     Username
-                    <input
-                      required
-                      name="username"
-                      minLength={signup ? 3 : 1}
-                      maxLength={150}
-                      autoComplete="username"
-                    />
+                    <input required name="username" maxLength={150} autoComplete="username" />
                   </label>
                 )}
                 {(signup || recovery) && (
@@ -199,14 +195,13 @@ function AuthForm() {
                     <input type="email" required name="email" autoComplete="email" />
                   </label>
                 )}
-                {(login || signup || reset) && (
-                  <Password
-                    name="password1"
+                {login && <Password name="password1" label="Password" current />}
+                {(signup || reset) && (
+                  <NewPassword
+                    names={['password1', 'password2']}
                     label={reset ? 'New password' : 'Password'}
-                    current={login}
                   />
                 )}
-                {(signup || reset) && <Password name="password2" label="Confirm password" />}
                 {login && (
                   <Link className="underline" to={'/auth/reset-password' + suffix}>
                     Forgot password or username?

@@ -2,6 +2,7 @@
 
 from unittest.mock import patch
 
+from challenges.models import ChallengePhaseSplit, DatasetSplit, Leaderboard
 from django.core.files.base import ContentFile
 
 from .base import ChallengeCase
@@ -91,6 +92,57 @@ class Diagnostics(ChallengeCase):
         self.filtered(self.read("stdout_file"))
         with self.entry.stdout_file.open("rb") as original:
             self.assertEqual(original.read(), self.text.encode())
+
+    def test_hosts_only_scores_also_withhold_the_results_file(self):
+        field = "submission_result_file"
+        query = {"submission": self.entry.pk, "field": field}
+        history = self.url + f"phases/{self.phase.pk}/history/"
+        original = "/api/jobs/submission_files/"
+        original_list = (
+            f"/api/jobs/challenge/{self.challenge.pk}"
+            f"/challenge_phase/{self.phase.pk}/submission/"
+        )
+        splits = [
+            ChallengePhaseSplit.objects.create(
+                challenge_phase=self.phase,
+                dataset_split=DatasetSplit.objects.create(
+                    name=name, codename=name
+                ),
+                leaderboard=Leaderboard.objects.create(schema={}),
+                visibility=ChallengePhaseSplit.OWNER_AND_HOST,
+            )
+            for name in ("dev", "test")
+        ]
+
+        def check(user, status, original_status):
+            self.client.force_authenticate(user)
+            self.assertEqual(
+                [
+                    self.client.get(self.files + field + "/").status_code,
+                    self.client.get(
+                        "/api/next/submission-files/", query
+                    ).status_code,
+                    self.client.get(original, query).status_code,
+                ],
+                [status, status, original_status],
+            )
+            scope = "all" if user == self.host else "mine"
+            row = self.client.get(history, {"scope": scope}).data["results"][0]
+            self.assertIs(row.get(field, False), status == 200)
+            self.assertIs(row["stdout_file"], True)
+
+        check(self.member, 200, 200)
+        self.assertTrue(
+            self.client.get(original_list).data["results"][0][field]
+        )
+        # One private leaderboard is enough: the phase shares a single file.
+        splits[1].visibility = ChallengePhaseSplit.HOST
+        splits[1].save()
+        check(self.member, 403, 404)
+        self.assertIsNone(
+            self.client.get(original_list).data["results"][0][field]
+        )
+        check(self.host, 200, 200)
 
     def test_challenge_configuration_filters_historical_diagnostics(self):
         self.client.force_authenticate(self.host)

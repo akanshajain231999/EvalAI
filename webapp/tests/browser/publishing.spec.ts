@@ -224,8 +224,9 @@ test('score the original EvalAI line example and rehearse against changed annota
         await button('Refresh submissions').click();
         await expect(row).toContainText('finished', { timeout: 1100 });
       }).toPass({ timeout: 22000, intervals: [900, 2000] });
-      await row.getByRole('button', { name: /Inspect/ }).click();
+      await row.getByRole('button', { name: /View details/ }).click();
       const output = page.waitForEvent('download');
+      await button('Download files').click();
       await button('Results').click();
       const stream = await (await output).createReadStream();
       let text = '';

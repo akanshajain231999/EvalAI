@@ -75,6 +75,7 @@ urlpatterns = [
     path("api/next/index/", discovery.index),
     path("api/next/notifications/", announcements.notifications),
     path("api/next/contact/", public.contact),
+    path("api/next/username/", public.username),
     path("api/next/verified/", public.verified),
     path("api/next/submission-files/", entries.lookup),
     path("api/challenges/<int:cid>/send-invitation/", invitations.invite),

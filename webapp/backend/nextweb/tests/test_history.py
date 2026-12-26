@@ -6,6 +6,7 @@ from challenges.models import (
     Leaderboard,
     LeaderboardData,
 )
+from django.core.files.base import ContentFile
 from jobs.models import Submission
 from participants.models import Participant, ParticipantTeam
 
@@ -70,6 +71,24 @@ class HistoryTests(ChallengeCase):
         self.client.force_authenticate(self.stranger)
         self.assertEqual(self.client.get(self.history).status_code, 403)
 
+    def test_scores_hidden_on_the_leaderboard_stay_with_the_team(self):
+        self.entry.submission_result_file.save(
+            "result.json", ContentFile(b'{"score": 83.12609}')
+        )
+        self.split.visibility = ChallengePhaseSplit.PUBLIC
+        self.split.show_scores_on_leaderboard = False
+        self.split.save()
+        Submission.objects.filter(pk=self.entry.pk).update(is_public=True)
+        board = self.client.get(self.url + f"rankings/{self.split.pk}/")
+        self.assertEqual(board.data["rows"][0]["scores"], [])
+        file = f"entries/{self.entry.pk}/files/submission_result_file/"
+        for user, scope in ((self.member, "mine"), (self.host, "all")):
+            self.client.force_authenticate(user)
+            row = self.rows(scope=scope)[0]
+            self.assertEqual(row["scores"][0]["value"], 83.12609)
+            self.assertIs(row["submission_result_file"], True)
+            self.assertEqual(self.client.get(self.url + file).status_code, 200)
+
     def test_phase_split_permissions_and_disabled_results_apply_before_export(
         self,
     ):
@@ -78,11 +97,6 @@ class HistoryTests(ChallengeCase):
         self.assertEqual(self.rows()[0]["scores"], [])
         self.client.force_authenticate(self.host)
         self.assertTrue(self.rows(scope="all")[0]["scores"])
-        self.split.show_scores_on_leaderboard = False
-        self.split.save()
-        self.assertEqual(self.rows(scope="all")[0]["scores"], [])
-        self.split.show_scores_on_leaderboard = True
-        self.split.save()
         self.row.is_disabled = True
         self.row.save()
         self.assertEqual(self.rows(scope="all")[0]["scores"], [])

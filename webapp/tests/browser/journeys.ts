@@ -28,8 +28,9 @@ export async function checkPrivateResult(page: Page, method: string, score: numb
     await page.getByRole('button', { name: 'Refresh submissions' }).click();
     await expect(row).toContainText('finished', { timeout: 1000 });
   }).toPass({ timeout: 26000, intervals: [1000, 2500, 5000] });
-  await row.getByRole('button', { name: /Inspect/ }).click();
+  await row.getByRole('button', { name: /View details/ }).click();
   const file = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Download files' }).click();
   await page.getByRole('button', { name: 'Results', exact: true }).click();
   const contents = await (await file).createReadStream();
   let json = '';

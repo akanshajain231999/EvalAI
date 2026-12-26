@@ -7,7 +7,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
-  Ellipsis,
   Plus,
   RefreshCw,
 } from 'lucide-react';
@@ -31,6 +30,7 @@ import {
   type Registration,
 } from '../lib/entries';
 import { Dialog, Empty, Failure, Loading, Away } from '../ui/common';
+import { Menu } from '../ui/menu';
 import { MethodFields, usePhase } from './entry-fields';
 import './entries.css';
 
@@ -236,7 +236,7 @@ function HistoryTable({ view, phase, all }: HistoryProps & { phase: Phase }) {
                   <th>Runtime</th>
                   <th>Submitted</th>
                   <th>Visibility</th>
-                  <th aria-label="Details" />
+                  <th>Details</th>
                 </tr>
               </thead>
               <tbody>
@@ -270,11 +270,11 @@ function HistoryTable({ view, phase, all }: HistoryProps & { phase: Phase }) {
                     </td>
                     <td>
                       <button
-                        className="icon"
-                        aria-label={'Inspect #' + r.id}
+                        className="link"
+                        aria-label={'View details of #' + r.id}
                         onClick={() => select(r.id)}
                       >
-                        <Ellipsis size={18} />
+                        View
                       </button>
                     </td>
                   </tr>
@@ -544,27 +544,21 @@ function EntryDetails({ entry: r, view, phase, all, previous, onClose }: DetailP
               </div>
             </section>
           )}
-          {visibleFiles.length > 0 && (
-            <div className="actions">
-              {visibleFiles.map((kind) => (
-                <button
-                  className="btn small"
-                  key={kind}
-                  disabled={files.isPending}
-                  onClick={() => files.mutate(kind)}
-                >
-                  <Download size={14} />
-                  {fileTypes[kind]}
-                </button>
-              ))}
-            </div>
-          )}
           {files.error && <Failure error={files.error} />}
-          <div className="actions">
-            {c.is_active && !all && (
-              <button className="btn primary small" onClick={() => show('edit')}>
-                Edit details
-              </button>
+          <div className="actions entry-actions">
+            {visibleFiles.length > 0 && (
+              <Menu
+                disabled={files.isPending}
+                label={
+                  <>
+                    <Download size={14} aria-hidden /> Download files
+                  </>
+                }
+                choices={visibleFiles.map((kind) => ({
+                  name: fileTypes[kind],
+                  choose: () => files.mutate(kind),
+                }))}
+              />
             )}
             {allowed.map((key) => (
               <button
@@ -575,6 +569,11 @@ function EntryDetails({ entry: r, view, phase, all, previous, onClose }: DetailP
                 {actions[key]}
               </button>
             ))}
+            {c.is_active && !all && (
+              <button className="btn primary small" onClick={() => show('edit')}>
+                Edit details
+              </button>
+            )}
           </div>
         </>
       ) : (

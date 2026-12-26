@@ -38,6 +38,12 @@ test('organization logos load and can be paused or scrolled', async ({ page }) =
   await expect
     .poll(() => logo.evaluate((i: HTMLImageElement) => i.naturalWidth))
     .toBeGreaterThan(0);
+  // Logos that are still outside must be ready before the row brings them in.
+  const missing = () =>
+    page
+      .locator('.partners img')
+      .evaluateAll((all) => all.filter((i) => !(i as HTMLImageElement).naturalWidth).length);
+  await expect.poll(missing).toBe(0);
   await page.getByRole('button', { name: 'Pause organization logos' }).click();
   await expect(page.getByRole('button', { name: 'Resume organization logos' })).toBeVisible();
   await page.emulateMedia({ reducedMotion: 'reduce' });

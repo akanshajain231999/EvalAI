@@ -28,6 +28,7 @@ from .access import (
     member_api,
     require_host,
     require_team,
+    results_withheld,
 )
 from .entries import DOWNLOADS, HOST_DOWNLOADS, PENDING, READY
 
@@ -106,7 +107,6 @@ def visible_scores(phase, page, host):
             ],
             challenge_phase_split__challenge_phase=phase,
             challenge_phase_split__visibility__in=visibility,
-            challenge_phase_split__show_scores_on_leaderboard=True,
             leaderboard_id=F("challenge_phase_split__leaderboard_id"),
             is_disabled=False,
         )
@@ -135,11 +135,13 @@ def visible_scores(phase, page, host):
     return scores
 
 
-def describe(entry, scores, all_teams, host):
+def describe(entry, scores, all_teams, host, withheld):
     # Files are capability indicators. The download views recheck membership at read time.
     fields = DOWNLOADS | HOST_DOWNLOADS if host else DOWNLOADS
     if not host and entry.challenge_phase.disable_logs:
         fields = fields - {"stdout_file", "stderr_file"}
+    if withheld:
+        fields = fields - {"submission_result_file"}
     data = {
         key: getattr(entry, key)
         for key in (
@@ -204,8 +206,9 @@ def history(request, cid, pid):
     rows = by_filters(rows, filters).order_by("-submitted_at", "-id")
     paginator, page = page_for(request, rows, all_teams)
     scores = visible_scores(phase, page, host)
+    withheld = not host and results_withheld(phase.pk)
     return paginator.get_paginated_response(
-        [describe(r, scores[r.pk], all_teams, host) for r in page]
+        [describe(r, scores[r.pk], all_teams, host, withheld) for r in page]
     )
 
 

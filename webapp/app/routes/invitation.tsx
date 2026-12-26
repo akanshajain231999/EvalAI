@@ -5,7 +5,7 @@ import { useMutation } from '@tanstack/react-query';
 import { ApiError, catalogPath, challengePath, request, useResource, useSession } from '../lib/api';
 import { Header } from '../ui/shell';
 import { Failure, Loading } from '../ui/common';
-import { Password } from '../ui/password';
+import { NewPassword } from '../ui/password';
 import './auth.css';
 
 type Invitation = {
@@ -121,8 +121,7 @@ function Invite({ token }: { token: string }) {
                   autoComplete="family-name"
                 />
               </label>
-              <Password label="Password" name="password" />
-              <Password label="Confirm password" name="confirmation" />
+              <NewPassword names={['password', 'confirmation']} />
             </>
           )}
           {accept.error && <Failure error={accept.error} />}

@@ -206,6 +206,21 @@ update(
         self._stash_user(user)
         return None""",
 )
+# "Hosts only" must also cover the results file in the original API and the CLI.
+update(
+    "apps/jobs/artifacts.py",
+    """        if field in ("environment_log_file", "submission_metadata_file"):
+            return False
+""",
+    """        if field in ("environment_log_file", "submission_metadata_file"):
+            return False
+        if field == "submission_result_file":
+            from nextweb.access import results_withheld
+
+            if results_withheld(submission.challenge_phase_id):
+                return False
+""",
+)
 # Psycopg 3 renamed the PostgreSQL error code.
 update(
     "apps/challenges/management/commands/worker_rollout.py",

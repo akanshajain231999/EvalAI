@@ -16,11 +16,12 @@ test('the host checks a team and cannot revoke approval after even one submissio
   await page.getByPlaceholder('Filter by team').fill('Northstar');
   await expect(page.locator('tbody tr')).toHaveCount(2);
   await page
-    .getByRole('button', { name: /Inspect #/ })
+    .getByRole('button', { name: /View details of #/ })
     .first()
     .click();
   await expect(page.getByRole('dialog').getByText('Northstar', { exact: true })).toBeVisible();
   const download = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Download files' }).click();
   await page.getByRole('button', { name: 'Input file', exact: true }).click();
   expect((await download).suggestedFilename()).toMatch(/^submission-\d+-input_file.txt$/);
 });
@@ -34,7 +35,7 @@ test('a team member can inspect phase quotas, read history, update and restore m
   await expect(page.locator('tbody tr')).toHaveCount(2);
   const open = async () => {
     await page
-      .getByRole('button', { name: /Inspect #/ })
+      .getByRole('button', { name: /View details of #/ })
       .first()
       .click();
     await page.getByRole('button', { name: 'Edit details' }).click();
@@ -60,7 +61,7 @@ test('an exported submission link survives sign in and checks the viewer’s acc
   page,
 }) => {
   await signIn(page, 'participant_1', challenge + 'my-submission');
-  const inspect = page.getByRole('button', { name: /Inspect #/ }).first();
+  const inspect = page.getByRole('button', { name: /View details of #/ }).first();
   const label = (await inspect.getAttribute('aria-label')) || (await inspect.textContent());
   const id = label?.match(/#(\d+)/)?.[1];
   expect(id).toBeTruthy();

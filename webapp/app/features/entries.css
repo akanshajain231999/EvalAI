@@ -38,6 +38,12 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.entry-actions {
+  gap: 8px;
+}
+.entry-actions .menu {
+  margin-right: auto;
+}
 .entry-links {
   margin-top: 4px;
 }

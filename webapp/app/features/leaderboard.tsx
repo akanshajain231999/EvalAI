@@ -404,8 +404,12 @@ function RankTable({ split, metric, data }: { split: Split; metric: string; data
                   {metadata && (
                     <td>
                       {r.metadata.length ? (
-                        <button className="link" onClick={() => select(r.submission)}>
-                          View details
+                        <button
+                          className="link"
+                          aria-label={'View details of ' + r.team}
+                          onClick={() => select(r.submission)}
+                        >
+                          View
                         </button>
                       ) : (
                         '—'

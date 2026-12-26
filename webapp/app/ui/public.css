@@ -201,6 +201,10 @@
 .impact dd span {
   color: #be5100;
 }
+.partners {
+  max-width: 990px;
+  margin-inline: auto;
+}
 .partners h3 {
   display: flex;
   align-items: center;

@@ -201,6 +201,42 @@ class AccountFlow(APITestCase):
             self.assertEqual(answer.status_code, 400)
             self.assertEqual(answer.data, result.data)
 
+    def test_username_check_agrees_with_sign_up_and_hides_addresses(self):
+        for name in ("sunset", "invited@example.test"):
+            User.objects.create_user(username=name, email=name[0] + "@x.test")
+
+        def check(name):
+            result = self.post("next/username/", {"username": name})
+            self.assertEqual(result.status_code, 200, result.data)
+            return result.data["available"], result.data["message"]
+
+        self.assertEqual(check("sunrise"), (True, ""))
+        taken = (False, "This username is taken. Try another one.")
+        self.assertEqual(check("sunset"), taken)
+        self.assertEqual(check(" SunSet "), taken)
+        self.assertEqual(
+            check("two words"),
+            (False, "Use only letters, numbers or @ . _ + -"),
+        )
+        for name in ("a" * 151, ""):
+            available, message = check(name)
+            self.assertFalse(available)
+            self.assertTrue(message)
+        # An address gets the same answer with and without an account.
+        for name in ("invited@example.test", "nobody@example.test"):
+            self.assertEqual(check(name), (None, ""))
+        self.assertEqual(self.post("next/username/", []).status_code, 400)
+
+    def test_username_check_is_limited(self):
+        ip = {"REMOTE_ADDR": "192.0.2.44"}
+        codes = [
+            self.client.post(
+                "/api/next/username/", {"username": "sunset"}, **ip
+            ).status_code
+            for _ in range(31)
+        ]
+        self.assertEqual(codes, [200] * 30 + [429])
+
     def test_resend_addresses_pending_change_instead_of_verified_email(self):
         from allauth.account.models import EmailAddress
 
