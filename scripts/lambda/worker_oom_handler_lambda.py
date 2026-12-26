@@ -3,12 +3,12 @@ AWS Lambda function to handle ECS worker OOM (OutOfMemory) crashes.
 
 Triggered by EventBridge when an ECS task stops with an OOM error.
 This Lambda:
-1. Validates the event is an OOM crash (stoppedReason or exit code 137)
+1. Validates the event is an OOM crash, not a worker that ECS stopped
 2. Reads ECS service tags to get challenge_pk
 3. Checks if the event is stale (task def already upgraded)
 4. Increases worker memory by 1 GB, upgrading CPU tier if needed
-5. Registers a new task definition and force-deploys the service
-6. Calls the EvalAI API to update the challenge model and send email
+5. Reserves the service with EvalAI before changing the task definition
+6. Calls the EvalAI API to update the challenge, where hosts see the error
 
 If the maximum Fargate memory (30 GB at 4 vCPU) is already reached,
 scales the service to 0 and notifies the team.
@@ -17,7 +17,7 @@ Environment variables required:
 - ECS_CLUSTER: The ECS cluster name (e.g., "evalai-prod-cluster")
 - AWS_REGION: The AWS region (auto-set by Lambda runtime)
 - EVALAI_API_SERVER: The EvalAI API server URL (e.g., "https://eval.ai")
-- LAMBDA_AUTH_TOKEN: Shared secret token for authenticating with the EvalAI API
+- LAMBDA_AUTH_TOKEN: Dedicated OOM recovery identity for the EvalAI API
 
 EventBridge rule pattern:
 {
@@ -35,6 +35,7 @@ import logging
 import os
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
+from uuid import uuid4
 
 import boto3
 from botocore.exceptions import ClientError
@@ -79,19 +80,30 @@ def is_oom_event(detail):
     Check if the ECS task state change event indicates an OOM crash.
 
     An OOM is identified by either:
-    - stoppedReason containing "OutOfMemory"
-    - Any container having exit code 137 (SIGKILL, typical of OOM killer)
+    - stoppedReason or a container's reason containing "OutOfMemory"
+    - A container that exited by itself with code 137 (SIGKILL, typical of
+      the OOM killer)
+
+    Exit code 137 alone is not enough: ECS also kills a healthy worker that is
+    still busy 30 seconds after it was asked to stop, for example when the
+    service scales down.
     """
-    stopped_reason = detail.get("stoppedReason", "")
-    if "OutOfMemory" in stopped_reason:
+    stopped_reason = detail.get("stoppedReason") or ""
+    containers = detail.get("containers", [])
+    if "OutOfMemory" in stopped_reason or any(
+        "OutOfMemory" in (container.get("reason") or "")
+        for container in containers
+    ):
         return True
 
-    containers = detail.get("containers", [])
-    for container in containers:
-        if container.get("exitCode") == 137:
-            return True
-
-    return False
+    exited_by_itself = detail.get(
+        "stopCode"
+    ) == "EssentialContainerExited" or stopped_reason.startswith(
+        "Essential container"
+    )
+    return exited_by_itself and any(
+        container.get("exitCode") == 137 for container in containers
+    )
 
 
 def get_challenge_pk_from_service(ecs_client, cluster, service_name):
@@ -104,6 +116,7 @@ def get_challenge_pk_from_service(ecs_client, cluster, service_name):
         response = ecs_client.describe_services(
             cluster=cluster,
             services=[service_name],
+            include=["TAGS"],
         )
         services = response.get("services", [])
         if not services:
@@ -279,7 +292,7 @@ def scale_service_to_zero(ecs_client, cluster, service_name):
 
 def notify_evalai_api(challenge_pk, payload):
     """
-    Call the EvalAI API to update challenge fields and optionally send email.
+    Call the EvalAI API to update challenge fields.
     Uses urllib to avoid requiring the requests library in Lambda.
 
     payload is a dict that may contain:
@@ -287,7 +300,7 @@ def notify_evalai_api(challenge_pk, payload):
     - worker_memory (int)
     - worker_cpu_cores (int)
     - task_def_arn (str)
-    - send_email (bool)
+    - send_email (bool): EvalAI does not send this email yet
     """
     if not EVALAI_API_SERVER or not LAMBDA_AUTH_TOKEN:
         logger.error(
@@ -309,29 +322,46 @@ def notify_evalai_api(challenge_pk, payload):
     req = Request(url, data=data, headers=headers, method="PATCH")
 
     try:
-        with urlopen(req) as response:
-            response_body = response.read().decode("utf-8")
-            logger.info(
-                "Successfully notified EvalAI API for challenge %s: %s",
-                challenge_pk,
-                response_body,
-            )
+        with urlopen(req, timeout=10) as response:
+            if "proposed_task_def_arn" in payload:
+                return json.load(response).get("recorded") is True
+            if "remaining_ms" in payload:
+                # An older API or a generic successful response cannot
+                # authorize an ECS update.
+                return json.load(response).get("reserved") is True
             return True
-    except HTTPError as e:
-        logger.error(
-            "HTTP error notifying EvalAI API for challenge %s: %s %s",
+    except HTTPError as exc:
+        logger.warning(
+            "Worker callback declined for challenge %s (HTTP %s).",
             challenge_pk,
-            e.code,
-            e.read().decode("utf-8", errors="replace"),
+            exc.code,
         )
-        return False
-    except URLError as e:
-        logger.error(
-            "URL error notifying EvalAI API for challenge %s: %s",
-            challenge_pk,
-            str(e),
-        )
-        return False
+    except (URLError, OSError, ValueError, AttributeError):
+        logger.error("Worker callback failed for challenge %s.", challenge_pk)
+    return False
+
+
+def stop_worker_and_report(
+    ecs_client, cluster, service_name, challenge_pk, recovery_id, details
+):
+    """
+    Stop a worker that cannot be recovered, and save why for its hosts.
+
+    Returns True only if the worker was stopped and EvalAI saved the message.
+    """
+    stopped = scale_service_to_zero(ecs_client, cluster, service_name)
+    state = "stopped" if stopped else "could not be stopped"
+    reported = notify_evalai_api(
+        challenge_pk,
+        {
+            "recovery_id": recovery_id,
+            "evaluation_module_error": (
+                f"Worker {state}: OutOfMemoryError. {details}"
+            ),
+            "send_email": True,
+        },
+    )
+    return stopped and reported
 
 
 def handler(event, context):
@@ -400,6 +430,17 @@ def handler(event, context):
             "body": f"No challenge_pk tag found for service {service_name}.",
         }
 
+    recovery_id = str(uuid4())
+    if not event_task_def_arn or not notify_evalai_api(
+        challenge_pk,
+        {
+            "recovery_id": recovery_id,
+            "source_task_def_arn": event_task_def_arn,
+            "remaining_ms": context.get_remaining_time_in_millis(),
+        },
+    ):
+        return {"statusCode": 409, "body": "Worker recovery was not reserved."}
+
     # Get current memory/CPU from the task definition
     try:
         td_response = ecs_client.describe_task_definition(
@@ -410,17 +451,14 @@ def handler(event, context):
         current_cpu = int(td.get("cpu", "512"))
     except (ClientError, ValueError) as e:
         logger.error("Failed to get task def details: %s", str(e))
-        scale_service_to_zero(ecs_client, ECS_CLUSTER, service_name)
-        notify_evalai_api(
+        stop_worker_and_report(
+            ecs_client,
+            ECS_CLUSTER,
+            service_name,
             challenge_pk,
-            {
-                "evaluation_module_error": (
-                    "Worker stopped: OutOfMemoryError. "
-                    "Could not read current memory configuration. "
-                    "Please increase worker memory manually and restart."
-                ),
-                "send_email": True,
-            },
+            recovery_id,
+            "Could not read current memory configuration. "
+            "Please increase worker memory manually and restart.",
         )
         return {"statusCode": 500, "body": "Failed to read task definition."}
 
@@ -435,19 +473,20 @@ def handler(event, context):
             current_memory,
             current_cpu,
         )
-        scale_service_to_zero(ecs_client, ECS_CLUSTER, service_name)
-        notify_evalai_api(
+        if not stop_worker_and_report(
+            ecs_client,
+            ECS_CLUSTER,
+            service_name,
             challenge_pk,
-            {
-                "evaluation_module_error": (
-                    f"Worker stopped: OutOfMemoryError. "
-                    f"Current memory: {current_memory} MB (CPU: {current_cpu}). "
-                    f"Maximum Fargate memory reached. "
-                    f"The evaluation script needs to be optimized to use less memory."
-                ),
-                "send_email": True,
-            },
-        )
+            recovery_id,
+            f"Current memory: {current_memory} MB (CPU: {current_cpu}). "
+            f"Maximum Fargate memory reached. "
+            f"The evaluation script needs to be optimized to use less memory.",
+        ):
+            return {
+                "statusCode": 500,
+                "body": "Max memory reached, but the stop was not confirmed.",
+            }
         return {
             "statusCode": 200,
             "body": json.dumps(
@@ -474,49 +513,55 @@ def handler(event, context):
         ecs_client, event_task_def_arn, new_memory, new_cpu
     )
     if not new_task_def_arn:
-        scale_service_to_zero(ecs_client, ECS_CLUSTER, service_name)
-        notify_evalai_api(
+        stop_worker_and_report(
+            ecs_client,
+            ECS_CLUSTER,
+            service_name,
             challenge_pk,
-            {
-                "evaluation_module_error": (
-                    f"Worker stopped: OutOfMemoryError. "
-                    f"Failed to register new task definition with {new_memory} MB. "
-                    f"Please increase worker memory manually and restart."
-                ),
-                "send_email": True,
-            },
+            recovery_id,
+            f"Failed to register new task definition with {new_memory} MB. "
+            f"Please increase worker memory manually and restart.",
         )
         return {
             "statusCode": 500,
             "body": "Failed to register new task definition.",
         }
 
+    # Save the intended replacement first. If the completion callback is
+    # lost, a later invocation can reconcile this exact definition with ECS.
+    if not notify_evalai_api(
+        challenge_pk,
+        {
+            "recovery_id": recovery_id,
+            "proposed_task_def_arn": new_task_def_arn,
+        },
+    ):
+        return {
+            "statusCode": 409,
+            "body": "Worker replacement was not recorded.",
+        }
+
     # Update service with new task definition
     if not update_service_with_new_task_def(
         ecs_client, ECS_CLUSTER, service_name, new_task_def_arn
     ):
-        scale_service_to_zero(ecs_client, ECS_CLUSTER, service_name)
-        notify_evalai_api(
+        stop_worker_and_report(
+            ecs_client,
+            ECS_CLUSTER,
+            service_name,
             challenge_pk,
-            {
-                "evaluation_module_error": (
-                    f"Worker stopped: OutOfMemoryError. "
-                    f"New task definition registered ({new_memory} MB) but "
-                    f"failed to update the service. "
-                    f"Please restart the worker manually."
-                ),
-                "task_def_arn": new_task_def_arn,
-                "worker_memory": new_memory,
-                "worker_cpu_cores": new_cpu,
-                "send_email": True,
-            },
+            recovery_id,
+            f"New task definition registered ({new_memory} MB) but "
+            f"failed to update the service. "
+            f"Please restart the worker manually.",
         )
         return {"statusCode": 500, "body": "Failed to update service."}
 
     # Notify API to update model fields and send email
-    notify_evalai_api(
+    if not notify_evalai_api(
         challenge_pk,
         {
+            "recovery_id": recovery_id,
             "evaluation_module_error": (
                 f"Worker OOM detected. Auto-increased memory: "
                 f"{current_memory} -> {new_memory} MB "
@@ -528,7 +573,11 @@ def handler(event, context):
             "task_def_arn": new_task_def_arn,
             "send_email": True,
         },
-    )
+    ):
+        return {
+            "statusCode": 500,
+            "body": "Worker recovery could not be confirmed.",
+        }
 
     logger.info(
         "OOM auto-retry completed for challenge %s: memory %s -> %s, CPU %s -> %s",

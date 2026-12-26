@@ -53,6 +53,41 @@ class TestIsOomEvent(unittest.TestCase):
         }
         self.assertTrue(self.module.is_oom_event(detail))
 
+    def test_oom_via_container_reason(self):
+        detail = {
+            "stopCode": "ServiceSchedulerInitiated",
+            "stoppedReason": "Scaling activity initiated by (deployment x)",
+            "containers": [
+                {"exitCode": 0, "name": "worker"},
+                {
+                    "exitCode": 137,
+                    "name": "code_upload_worker",
+                    "reason": "OutOfMemoryError: Container killed due to memory usage",
+                },
+            ],
+        }
+        self.assertTrue(self.module.is_oom_event(detail))
+
+    def test_not_oom_when_ecs_force_stops_the_worker(self):
+        # A worker that is still busy 30 seconds after ECS asks it to stop is
+        # killed, which also gives exit code 137.
+        for code, reason in (
+            (
+                "ServiceSchedulerInitiated",
+                "Scaling activity initiated by (deployment x)",
+            ),
+            ("SpotInterruption", "Your Spot Task was interrupted."),
+            ("UserInitiated", "Stopped from the console"),
+        ):
+            for stop_code in ({"stopCode": code}, {}):
+                with self.subTest(code=code, given=bool(stop_code)):
+                    detail = {
+                        **stop_code,
+                        "stoppedReason": reason,
+                        "containers": [{"exitCode": 137, "name": "worker"}],
+                    }
+                    self.assertFalse(self.module.is_oom_event(detail))
+
     def test_not_oom_normal_exit(self):
         detail = {
             "stoppedReason": "Essential container exited",
@@ -120,6 +155,22 @@ class TestGetChallengePkFromService(unittest.TestCase):
             mock_client, "test-cluster", "test_service"
         )
         self.assertEqual(result, "42")
+
+    def test_asks_ecs_for_the_tags(self):
+        # ECS leaves the tags out unless the request includes them.
+        def describe_services(include=(), **kwargs):
+            service = {"serviceName": "my-service"}
+            if "TAGS" in include:
+                service["tags"] = [{"key": "challenge_pk", "value": "42"}]
+            return {"services": [service]}
+
+        client = MagicMock(describe_services=describe_services)
+        self.assertEqual(
+            self.module.get_challenge_pk_from_service(
+                client, "test-cluster", "my-service"
+            ),
+            "42",
+        )
 
     def test_returns_none_when_no_tag(self):
         mock_client = MagicMock()
@@ -482,13 +533,15 @@ class TestHandler(unittest.TestCase):
         self.env_patcher = patch.dict(os.environ, ENV_VARS)
         self.env_patcher.start()
         self.module = _import_lambda_module()
+        self.context = MagicMock()
+        self.context.get_remaining_time_in_millis.return_value = 60000
 
     def tearDown(self):
         self.env_patcher.stop()
 
     def test_ignores_non_stopped_events(self):
         event = {"detail": {"lastStatus": "RUNNING"}}
-        result = self.module.handler(event, None)
+        result = self.module.handler(event, self.context)
         self.assertEqual(result["statusCode"], 200)
         self.assertIn("Not a STOPPED event", result["body"])
 
@@ -500,7 +553,7 @@ class TestHandler(unittest.TestCase):
                 "containers": [{"exitCode": 0}],
             }
         }
-        result = self.module.handler(event, None)
+        result = self.module.handler(event, self.context)
         self.assertEqual(result["statusCode"], 200)
         self.assertIn("Not an OOM event", result["body"])
 
@@ -512,7 +565,7 @@ class TestHandler(unittest.TestCase):
                 "group": "family:something",
             }
         }
-        result = self.module.handler(event, None)
+        result = self.module.handler(event, self.context)
         self.assertEqual(result["statusCode"], 400)
         self.assertIn("Could not determine service name", result["body"])
 
@@ -526,7 +579,7 @@ class TestHandler(unittest.TestCase):
         }
 
         event = _make_oom_event(task_def_arn="arn:task-def:OLD")
-        result = self.module.handler(event, None)
+        result = self.module.handler(event, self.context)
 
         self.assertEqual(result["statusCode"], 200)
         self.assertIn("Stale OOM event", result["body"])
@@ -542,10 +595,48 @@ class TestHandler(unittest.TestCase):
         }
 
         event = _make_oom_event(task_def_arn=task_def_arn)
-        result = self.module.handler(event, None)
+        result = self.module.handler(event, self.context)
 
         self.assertEqual(result["statusCode"], 400)
         self.assertIn("No challenge_pk tag found", result["body"])
+
+    def test_reservation_requires_explicit_acknowledgement(self):
+        with patch.object(self.module, "urlopen") as send:
+            response = send.return_value.__enter__.return_value
+            for body, expected in (
+                (b'{"reserved":true}', True),
+                (b'{"reserved":false}', False),
+                (b'{"reserved":1}', False),
+                (b"{}", False),
+                (b"invalid", False),
+            ):
+                response.read.return_value = body
+                self.assertIs(
+                    self.module.notify_evalai_api(
+                        "42", {"remaining_ms": 60000}
+                    ),
+                    expected,
+                )
+            self.assertTrue(
+                self.module.notify_evalai_api(
+                    "42", {"evaluation_module_error": "done"}
+                )
+            )
+            send.side_effect = self.module.HTTPError(
+                "https://example.invalid", 409, "Declined", {}, None
+            )
+            self.assertFalse(
+                self.module.notify_evalai_api("42", {"remaining_ms": 60000})
+            )
+
+    @patch("boto3.client")
+    def test_recovery_conflict_never_modifies_the_service(self, client):
+        ecs = client.return_value
+        _mock_ecs_for_handler(ecs)
+        self.module.notify_evalai_api = MagicMock(return_value=False)
+        self.module.handler(_make_oom_event(), self.context)
+        ecs.update_service.assert_not_called()
+        ecs.register_task_definition.assert_not_called()
 
     @patch("boto3.client")
     def test_auto_retry_increases_memory(self, mock_boto3_client):
@@ -565,7 +656,7 @@ class TestHandler(unittest.TestCase):
         self.module.notify_evalai_api = MagicMock(return_value=True)
 
         event = _make_oom_event(task_def_arn=task_def_arn)
-        result = self.module.handler(event, None)
+        result = self.module.handler(event, self.context)
 
         self.assertEqual(result["statusCode"], 200)
         body = json.loads(result["body"])
@@ -583,6 +674,13 @@ class TestHandler(unittest.TestCase):
             forceNewDeployment=True,
         )
 
+        begin = self.module.notify_evalai_api.call_args_list[0].args[1]
+        self.assertEqual(begin["source_task_def_arn"], task_def_arn)
+        self.assertEqual(begin["remaining_ms"], 60000)
+        self.assertEqual(
+            begin["recovery_id"],
+            self.module.notify_evalai_api.call_args.args[1]["recovery_id"],
+        )
         # Verify API payload includes worker config fields
         api_call = self.module.notify_evalai_api.call_args[0]
         self.assertEqual(api_call[0], "42")
@@ -613,7 +711,7 @@ class TestHandler(unittest.TestCase):
         self.module.notify_evalai_api = MagicMock(return_value=True)
 
         event = _make_oom_event(task_def_arn=task_def_arn)
-        result = self.module.handler(event, None)
+        result = self.module.handler(event, self.context)
 
         body = json.loads(result["body"])
         self.assertEqual(body["new_memory"], 5120)
@@ -635,7 +733,7 @@ class TestHandler(unittest.TestCase):
         self.module.notify_evalai_api = MagicMock(return_value=True)
 
         event = _make_oom_event(task_def_arn=task_def_arn)
-        result = self.module.handler(event, None)
+        result = self.module.handler(event, self.context)
 
         body = json.loads(result["body"])
         self.assertIn("Max memory reached", body["message"])
@@ -657,6 +755,41 @@ class TestHandler(unittest.TestCase):
         self.assertTrue(payload["send_email"])
 
     @patch("boto3.client")
+    def test_max_memory_reports_a_stop_that_failed(self, mock_boto3_client):
+        for stop_error, notified in (
+            (ClientError({"Error": {"Code": "Err"}}, "UpdateService"), True),
+            (None, False),
+        ):
+            with self.subTest(stopped=not stop_error, notified=notified):
+                mock_ecs = mock_boto3_client.return_value = MagicMock()
+                _mock_ecs_for_handler(
+                    mock_ecs, current_memory="30720", current_cpu="4096"
+                )
+                mock_ecs.update_service.side_effect = stop_error
+                # The reservation succeeds, then the final status is sent.
+                self.module.notify_evalai_api = MagicMock(
+                    side_effect=[True, notified]
+                )
+
+                result = self.module.handler(_make_oom_event(), self.context)
+
+                self.assertEqual(result["statusCode"], 500)
+                reserved, final = [
+                    call.args
+                    for call in self.module.notify_evalai_api.call_args_list
+                ]
+                self.assertEqual(reserved[0], final[0])
+                self.assertEqual(
+                    reserved[1]["recovery_id"], final[1]["recovery_id"]
+                )
+                self.assertEqual(
+                    final[1]["evaluation_module_error"].startswith(
+                        "Worker stopped:"
+                    ),
+                    not stop_error,
+                )
+
+    @patch("boto3.client")
     def test_clone_failure_scales_to_zero(self, mock_boto3_client):
         mock_ecs = MagicMock()
         mock_boto3_client.return_value = mock_ecs
@@ -676,7 +809,7 @@ class TestHandler(unittest.TestCase):
         self.module.notify_evalai_api = MagicMock(return_value=True)
 
         event = _make_oom_event(task_def_arn=task_def_arn)
-        result = self.module.handler(event, None)
+        result = self.module.handler(event, self.context)
 
         self.assertEqual(result["statusCode"], 500)
         # Verify fallback: scaled to 0
@@ -707,10 +840,39 @@ class TestHandler(unittest.TestCase):
         self.module.notify_evalai_api = MagicMock(return_value=True)
 
         event = _make_oom_event(task_def_arn=task_def_arn)
-        result = self.module.handler(event, None)
+        result = self.module.handler(event, self.context)
 
         self.assertEqual(result["statusCode"], 500)
         self.assertIn("Failed to update service", result["body"])
+        self.assertNotIn(
+            "task_def_arn", self.module.notify_evalai_api.call_args.args[1]
+        )
+
+    @patch("boto3.client")
+    def test_recovery_only_updates_ecs_after_recording_the_replacement(
+        self, client
+    ):
+        ecs = client.return_value
+        _mock_ecs_for_handler(ecs)
+        self.module.notify_evalai_api = MagicMock(side_effect=[True, False])
+        result = self.module.handler(_make_oom_event(), self.context)
+        self.assertIn(
+            "proposed_task_def_arn",
+            self.module.notify_evalai_api.call_args.args[1],
+        )
+        ecs.update_service.assert_not_called()
+        self.assertEqual(result["statusCode"], 409)
+
+    @patch("boto3.client")
+    def test_recovery_requires_confirmation_after_ecs_update(self, client):
+        ecs = client.return_value
+        _mock_ecs_for_handler(ecs)
+        self.module.notify_evalai_api = MagicMock(
+            side_effect=[True, True, False]
+        )
+        result = self.module.handler(_make_oom_event(), self.context)
+        ecs.update_service.assert_called_once()
+        self.assertEqual(result["statusCode"], 500)
 
     @patch("boto3.client")
     def test_exit_code_137_triggers_auto_retry(self, mock_boto3_client):
@@ -740,7 +902,7 @@ class TestHandler(unittest.TestCase):
             }
         }
 
-        result = self.module.handler(event, None)
+        result = self.module.handler(event, self.context)
 
         self.assertEqual(result["statusCode"], 200)
         body = json.loads(result["body"])

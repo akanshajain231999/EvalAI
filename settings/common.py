@@ -60,7 +60,6 @@ OUR_APPS = [
     "jobs",
     "participants",
     "web",
-    "scout",
 ]
 
 THIRD_PARTY_APPS = [
@@ -265,15 +264,19 @@ CELERY_BROKER_TRANSPORT_OPTIONS = {
 }
 
 # Celery Beat schedule: periodic tasks. Beat runs inside the celery worker
-# (docker/prod/celery/container-start.sh), which also runs them.
+# (docker/prod/celery/container-start.sh), which also runs them. A task here
+# must be safe to run twice, or early: see evalai/scheduler.py.
 #
-# Beat did not run in production until this schedule was first loaded, so two
-# tasks written for it never ran, and each would act on everything since on its
-# first run. They are left out until someone reviews them:
+# Beat did not run in production until this schedule was first loaded, so a
+# task written for it never ran, and it would act on everything since on its
+# first run. It is left out until someone reviews it:
 # accounts.tasks.deactivate_stale_bounced_accounts, which deactivates users
-# whose email bounced, and scout.tasks.send_daily_outreach, which emails
-# challenge organizers.
+# whose email bounced.
 CELERY_BEAT_SCHEDULE = {
+    "verify-new-worker-activations": {
+        "task": "jobs.tasks.verify_new_worker_activations",
+        "schedule": datetime.timedelta(minutes=5),
+    },
     # Fails code-upload submissions stuck in a pending status, which would
     # otherwise keep their challenge's GPU node up, and alerts on challenges
     # with waiting submissions but no worker.
@@ -281,9 +284,21 @@ CELERY_BEAT_SCHEDULE = {
         "task": "jobs.tasks.fail_stale_code_upload_submissions",
         "schedule": datetime.timedelta(minutes=30),
     },
+    "retry-pending-challenge-updates": {
+        "task": "jobs.tasks.retry_pending_challenge_updates",
+        "schedule": datetime.timedelta(minutes=5),
+    },
     # Recover interrupted dispatch of downloaded inputs and static predictions.
     "queue-pending-scoring-messages": {
         "task": "jobs.tasks.queue_pending_scoring_messages",
+        "schedule": datetime.timedelta(minutes=5),
+    },
+    # Alerts on Spot challenges whose Spot nodes fail to start, which
+    # otherwise only shows as submissions slowly moving to On-Demand, and
+    # records a Spot quota refusal for the worker, which then moves waiting
+    # submissions at once. Every 5 minutes, so that move follows soon.
+    "alert-on-failed-spot-launches": {
+        "task": "jobs.tasks.alert_on_failed_spot_launches",
         "schedule": datetime.timedelta(minutes=5),
     },
 }
@@ -434,20 +449,6 @@ DJANGO_SERVER_PORT = os.environ.get("DJANGO_SERVER_PORT")
 HOSTNAME = os.environ.get("HOSTNAME")
 FRONTEND_ORIGIN = os.environ.get("EVALAI_FRONTEND_ORIGIN")
 
-# Yutori scout integration
-YUTORI_API_KEY = os.environ.get("YUTORI_API_KEY", "")
-YUTORI_API_BASE = os.environ.get("YUTORI_API_BASE", "https://api.yutori.com")
-DEFAULT_TIMEOUT_SECONDS = int(os.environ.get("DEFAULT_TIMEOUT_SECONDS", "30"))
-# Webhook URL base for Yutori callbacks. Defaults to EVALAI_API_SERVER;
-# set SCOUT_PUBLIC_BASE_URL only when it must differ (e.g. ngrok in local dev).
-SCOUT_PUBLIC_BASE_URL = (
-    os.environ.get("SCOUT_PUBLIC_BASE_URL") or EVALAI_API_SERVER
-)
-OUTREACH_FROM_EMAIL = os.environ.get(
-    "OUTREACH_FROM_EMAIL",
-    "EvalAI Team <team@eval.ai>",
-)
-
 SENDGRID_SETTINGS = {
     "TEMPLATES": {
         "CHALLENGE_INVITATION": os.environ.get(
@@ -467,9 +468,6 @@ SENDGRID_SETTINGS = {
         ),
         "SUBSCRIPTION_PLANS_EMAIL": os.environ.get(
             "SENDGRID_SUBSCRIPTION_PLANS_TEMPLATE_ID"
-        ),
-        "OUTREACH_BENCHMARK_HOSTING": os.environ.get(
-            "SENDGRID_OUTREACH_BENCHMARK_HOSTING_TEMPLATE_ID"
         ),
     }
 }

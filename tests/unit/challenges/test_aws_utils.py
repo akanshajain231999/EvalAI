@@ -105,6 +105,11 @@ from django.db import DatabaseError
 from django.test import override_settings
 from hosts.models import ChallengeHostTeam
 
+PERMANENT_KEYS = {
+    "AWS_ACCESS_KEY_ID": "access_key",
+    "AWS_SECRET_ACCESS_KEY": "secret_key",
+}
+
 
 class AWSUtilsTestCase(TestCase):
     @mock.patch("challenges.models.ChallengeEvaluationCluster.objects.get")
@@ -228,6 +233,31 @@ class TestCreateServiceByChallengePk:
         assert mock_challenge.workers == 1
         mock_auto_scaling.assert_called_once_with(mock_challenge)
         mock_schedule.assert_called_once_with(mock_challenge)
+
+    @pytest.mark.parametrize("spot", [False, True])
+    def test_workers_can_stay_off_public_addresses(
+        self, mock_client, mock_challenge, client_token, spot
+    ):
+        mock_challenge.workers = None
+        mock_challenge.task_def_arn = "valid_task_def_arn"
+        mock_challenge.use_fargate_spot = spot
+        mock_challenge.fargate_spot_weight = 1
+        mock_challenge.fargate_weight = 0
+
+        with patch.multiple(
+            aws_utils,
+            WORKER_ASSIGN_PUBLIC_IP="DISABLED",
+            setup_auto_scaling_for_service=MagicMock(),
+            schedule_challenge_cleanup=MagicMock(),
+        ):
+            create_service_by_challenge_pk(
+                mock_client, mock_challenge, client_token
+            )
+
+        network = mock_client.create_service.call_args.kwargs[
+            "networkConfiguration"
+        ]["awsvpcConfiguration"]
+        assert network["assignPublicIp"] == "DISABLED"
 
     def test_create_service_client_error(
         self, mock_client, mock_challenge, client_token
@@ -2046,11 +2076,14 @@ class TestStartWorkers(unittest.TestCase):
         queryset = [challenge]
 
         # Call the function
-        result = start_workers(queryset)
+        with patch("challenges.models.Challenge.objects.filter") as lookup:
+            result = start_workers(queryset)
 
         # Assert the error was cleared
         self.assertIsNone(challenge.evaluation_module_error)
-        challenge.save.assert_called()
+        lookup.return_value.update.assert_called_once_with(
+            evaluation_module_error=None
+        )
         self.assertEqual(result, {"count": 1, "failures": []})
 
     @patch("challenges.aws_utils.get_boto3_client")
@@ -2322,7 +2355,7 @@ class TestScaleWorkers(unittest.TestCase):
 
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_no_current_workers(
         self, mock_service_manager, mock_get_boto3_client, mock_settings
     ):
@@ -2360,7 +2393,7 @@ class TestScaleWorkers(unittest.TestCase):
 
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_same_num_of_tasks(
         self, mock_service_manager, mock_get_boto3_client, mock_settings
     ):
@@ -2398,7 +2431,7 @@ class TestScaleWorkers(unittest.TestCase):
 
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_success(
         self, mock_service_manager, mock_get_boto3_client, mock_settings
     ):
@@ -2435,7 +2468,7 @@ class TestScaleWorkers(unittest.TestCase):
 
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_failure(
         self, mock_service_manager, mock_get_boto3_client, mock_settings
     ):
@@ -2480,7 +2513,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_raises_auto_scaling_ceiling(
         self,
         mock_service_manager,
@@ -2514,7 +2547,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_aborts_when_auto_scaling_update_fails(
         self,
         mock_service_manager,
@@ -2543,7 +2576,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_rolls_back_ceiling_on_ecs_failure(
         self,
         mock_service_manager,
@@ -2577,7 +2610,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_logs_warning_when_rollback_fails(
         self,
         mock_service_manager,
@@ -2612,7 +2645,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_to_zero_preserves_ceiling(
         self,
         mock_service_manager,
@@ -2640,7 +2673,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_lowers_auto_scaling_ceiling(
         self,
         mock_service_manager,
@@ -2673,7 +2706,7 @@ class TestScaleWorkers(unittest.TestCase):
     @patch("challenges.aws_utils.settings", DEBUG=False)
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.setup_auto_scaling_for_service")
-    @patch("challenges.aws_utils.service_manager")
+    @patch("challenges.aws_utils._manage_service")
     def test_scale_workers_skips_auto_scaling_when_ceiling_unchanged(
         self,
         mock_service_manager,
@@ -3311,11 +3344,14 @@ class TestRestartWorkers(TestCase):
             "ResponseMetadata": {"HTTPStatusCode": HTTPStatus.OK}
         }
 
-        result = restart_workers(mock_queryset)
+        with patch("challenges.models.Challenge.objects.filter") as lookup:
+            result = restart_workers(mock_queryset)
 
         # Assert the error was cleared
         self.assertIsNone(challenge_with_workers.evaluation_module_error)
-        challenge_with_workers.save.assert_called()
+        lookup.return_value.update.assert_called_once_with(
+            evaluation_module_error=None
+        )
         self.assertEqual(result, {"count": 1, "failures": []})
 
     @patch("challenges.aws_utils.get_boto3_client")
@@ -3439,28 +3475,21 @@ class TestRestartWorkersSignalCallback(TestCase):
         self.assertIsNone(result)
 
     @patch("challenges.aws_utils.settings")
-    @patch("challenges.aws_utils.restart_workers")
-    def test_restart_workers_signal_callback_restarts_workers(
-        self, mock_restart_workers, mock_settings
+    @patch("jobs.challenge_updates.request_update")
+    def test_restart_workers_signal_callback_requests_restart(
+        self, request_update, mock_settings
     ):
         mock_settings.DEBUG = False
-
-        mock_challenge = MagicMock()
-        mock_challenge.pk = 1
-        mock_challenge.id = 1
-
-        mock_restart_workers.return_value = {"count": 1, "failures": []}
-
+        challenge = MagicMock(pk=1, workers=1)
         restart_workers_signal_callback(
             sender=None,
-            instance=mock_challenge,
+            instance=challenge,
             field_name="evaluation_script",
         )
-
-        mock_restart_workers.assert_called_once()
+        request_update.assert_called_once_with(1, "restart")
 
     @patch("challenges.aws_utils.settings")
-    @patch("challenges.aws_utils.restart_workers")
+    @patch("jobs.challenge_updates.request_update")
     @patch("challenges.aws_utils._file_content_changed")
     def test_restart_workers_signal_callback_identical_content_skips(
         self,
@@ -3777,14 +3806,9 @@ class TestGetLogsFromCloudwatch(TestCase):
             logGroupName="test-log-group"
         )
 
-        # Retrieve the actual arguments passed to logger.exception
-        args, kwargs = mock_logger.exception.call_args
-
-        # Check if the first argument of logger.exception contains the correct
-        # message
-        self.assertTrue(
-            "Delete failed" in str(args[0]),
-            f"Expected 'Delete failed' in {args[0]}",
+        mock_logger.exception.assert_not_called()
+        mock_logger.warning.assert_called_once_with(
+            "Could not delete the worker log group."
         )
 
     @patch("challenges.aws_utils.get_boto3_client")
@@ -3870,12 +3894,10 @@ class TestCreateEKSNodegroup(unittest.TestCase):
     @patch("challenges.aws_utils.settings")
     @patch("challenges.aws_utils.logger")
     @patch("challenges.aws_utils.construct_and_send_eks_cluster_creation_mail")
-    @patch("challenges.aws_utils.create_service_by_challenge_pk")
-    @patch("challenges.aws_utils.client_token_generator")
+    @patch("challenges.aws_utils.request_code_upload_start")
     def test_create_eks_nodegroup_success(
         self,
-        mock_client_token_generator,
-        mock_create_service_by_challenge_pk,
+        mock_request_code_upload_start,
         mock_construct_and_send_eks_cluster_creation_mail,
         mock_logger,
         mock_settings,
@@ -3932,7 +3954,12 @@ class TestCreateEKSNodegroup(unittest.TestCase):
         create_eks_nodegroup(mock_challenge, "test-cluster")
 
         # Assertions
-        mock_get_boto3_client.assert_called_with("ecs", mock_aws_credentials)
+        mock_get_boto3_client.assert_called_once_with(
+            "eks", mock_aws_credentials
+        )
+        mock_request_code_upload_start.assert_called_once_with(
+            mock_challenge.pk
+        )
 
         mock_client.create_nodegroup.assert_called_once_with(
             clusterName="test-cluster",
@@ -3970,12 +3997,10 @@ class TestCreateEKSNodegroup(unittest.TestCase):
     @patch("challenges.aws_utils.settings")
     @patch("challenges.aws_utils.logger")
     @patch("challenges.aws_utils.construct_and_send_eks_cluster_creation_mail")
-    @patch("challenges.aws_utils.create_service_by_challenge_pk")
-    @patch("challenges.aws_utils.client_token_generator")
+    @patch("challenges.aws_utils.request_code_upload_start")
     def test_create_eks_nodegroup_continues_when_name_not_recorded(
         self,
-        mock_client_token_generator,
-        mock_create_service_by_challenge_pk,
+        mock_request_code_upload_start,
         mock_construct_and_send_eks_cluster_creation_mail,
         mock_logger,
         mock_settings,
@@ -4016,7 +4041,7 @@ class TestCreateEKSNodegroup(unittest.TestCase):
         self.assertTrue(mock_logger.exception.called)
         # Provisioning still completes.
         self.assertTrue(mock_client.get_waiter.called)
-        self.assertTrue(mock_create_service_by_challenge_pk.called)
+        self.assertTrue(mock_request_code_upload_start.called)
 
     @patch("challenges.aws_utils.get_boto3_client")
     @patch("challenges.aws_utils.get_code_upload_setup_meta_for_challenge")
@@ -4735,7 +4760,7 @@ class TestRegisterTaskDefByChallengePk:
 
         mock_set_log_group_retention.assert_not_called()
 
-    @patch("challenges.aws_utils.JwtToken.objects.get")
+    @patch("challenges.aws_utils.get_working_token")
     @patch("challenges.models.ChallengeEvaluationCluster.objects.get")
     @patch("challenges.aws_utils.container_definition_code_upload_worker")
     @patch("challenges.aws_utils.container_definition_submission_worker")
@@ -4785,7 +4810,7 @@ class TestRegisterTaskDefByChallengePk:
             "{'family': 'test'}"
         )
 
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
 
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -4797,7 +4822,7 @@ class TestRegisterTaskDefByChallengePk:
 
         assert "family" in response or "Error" in response
 
-    @patch("challenges.aws_utils.JwtToken.objects.get")
+    @patch("challenges.aws_utils.get_working_token")
     @patch("challenges.models.ChallengeEvaluationCluster.objects.get")
     @patch("challenges.aws_utils.task_definition_code_upload_worker")
     @patch("challenges.utils.get_aws_credentials_for_challenge")
@@ -4834,7 +4859,7 @@ class TestRegisterTaskDefByChallengePk:
         mock_task_def_code_upload_worker.format.return_value = (
             "{'family': 'test'}"
         )
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
 
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -4865,7 +4890,7 @@ class TestRegisterTaskDefByChallengePk:
         mock_challenge.ephemeral_storage = 21
 
         mock_cluster_get.side_effect = ChallengeEvaluationCluster.DoesNotExist
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
 
         response = register_task_def_by_challenge_pk(
             mock_client, "queue", mock_challenge
@@ -4875,7 +4900,7 @@ class TestRegisterTaskDefByChallengePk:
             "ResponseMetadata": {"HTTPStatusCode": HTTPStatus.BAD_REQUEST},
         }
 
-    @patch("challenges.aws_utils.JwtToken.objects.get")
+    @patch("challenges.aws_utils.get_working_token")
     @patch("challenges.models.ChallengeEvaluationCluster.objects.get")
     @patch("challenges.aws_utils.container_definition_code_upload_worker")
     @patch("challenges.aws_utils.container_definition_submission_worker")
@@ -4925,7 +4950,7 @@ class TestRegisterTaskDefByChallengePk:
             "{'family': 'test'}"
         )
 
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
 
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -4937,7 +4962,7 @@ class TestRegisterTaskDefByChallengePk:
 
         assert "family" in response or "Error" in response
 
-    @patch("challenges.aws_utils.JwtToken.objects.get")
+    @patch("challenges.aws_utils.get_working_token")
     @patch("challenges.models.ChallengeEvaluationCluster.objects.get")
     @patch("challenges.aws_utils.container_definition_code_upload_worker")
     @patch("challenges.aws_utils.container_definition_submission_worker")
@@ -4982,7 +5007,7 @@ class TestRegisterTaskDefByChallengePk:
         mock_task_def_code_upload_worker.format.return_value = (
             "{'family': 'test'}"
         )
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
 
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -5003,7 +5028,7 @@ class TestRegisterTaskDefByChallengePk:
         assert mock_challenge.task_def_arn == "arn:aws:ecs:task-def"
         mock_challenge.save.assert_called_once()
 
-    @patch("challenges.aws_utils.JwtToken.objects.get")
+    @patch("challenges.aws_utils.get_working_token")
     @patch("challenges.models.ChallengeEvaluationCluster.objects.get")
     @patch("challenges.aws_utils.container_definition_code_upload_worker")
     @patch("challenges.aws_utils.container_definition_submission_worker")
@@ -5047,7 +5072,7 @@ class TestRegisterTaskDefByChallengePk:
         mock_task_def_code_upload_worker.format.return_value = (
             "{'family': 'test'}"
         )
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
 
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -5894,8 +5919,7 @@ class TestScheduleChallengeCleanup(unittest.TestCase):
         challenge.queue = "test_queue"
         challenge.end_date = datetime(2026, 12, 31, 23, 59, 59)
 
-        # Should not raise, just log
-        schedule_challenge_cleanup(challenge)
+        self.assertIs(schedule_challenge_cleanup(challenge), False)
 
     @patch("challenges.aws_utils.settings", DEBUG=True)
     def test_schedule_cleanup_skipped_in_debug(self, mock_settings):
@@ -6023,8 +6047,7 @@ class TestUpdateChallengeCleanupSchedule(unittest.TestCase):
         challenge.queue = "test_queue"
         challenge.end_date = datetime(2027, 6, 15, 12, 0, 0)
 
-        # Should not raise, just log the exception
-        update_challenge_cleanup_schedule(challenge)
+        self.assertIs(update_challenge_cleanup_schedule(challenge), False)
 
         mock_scheduler.update_schedule.assert_called_once()
 
@@ -6074,6 +6097,9 @@ class TestDeleteChallengeCleanupSchedule(unittest.TestCase):
 
 class TestHandleEndDateChange(TestCase):
     @patch("challenges.aws_utils.start_workers")
+    @patch(
+        "challenges.aws_utils.reconcile_worker_service", lambda challenge: True
+    )
     def test_end_date_extended_after_cleanup_recreates_workers(
         self, mock_start_workers
     ):
@@ -6081,8 +6107,8 @@ class TestHandleEndDateChange(TestCase):
         recreate everything."""
         from datetime import timedelta
 
-        from challenges.models import handle_end_date_change_for_challenge
         from django.utils import timezone
+        from jobs.challenge_updates import apply_change
 
         challenge = MagicMock()
         challenge.is_docker_based = False
@@ -6095,13 +6121,14 @@ class TestHandleEndDateChange(TestCase):
 
         mock_start_workers.return_value = {"count": 1, "failures": []}
 
-        handle_end_date_change_for_challenge(
-            sender=None, instance=challenge, created=False
-        )
+        apply_change(challenge, "end_date", expired=False)
 
         mock_start_workers.assert_called_once_with([challenge])
 
     @patch("challenges.aws_utils.update_challenge_cleanup_schedule")
+    @patch(
+        "challenges.aws_utils.reconcile_worker_service", lambda challenge: True
+    )
     def test_end_date_extended_with_active_workers_reschedules(
         self, mock_update_schedule
     ):
@@ -6109,8 +6136,8 @@ class TestHandleEndDateChange(TestCase):
         just reschedule the cleanup."""
         from datetime import timedelta
 
-        from challenges.models import handle_end_date_change_for_challenge
         from django.utils import timezone
+        from jobs.challenge_updates import apply_change
 
         challenge = MagicMock()
         challenge.is_docker_based = False
@@ -6121,9 +6148,7 @@ class TestHandleEndDateChange(TestCase):
         challenge._original_end_date = timezone.now() - timedelta(days=1)
         challenge.end_date = timezone.now() + timedelta(days=60)
 
-        handle_end_date_change_for_challenge(
-            sender=None, instance=challenge, created=False
-        )
+        apply_change(challenge, "end_date", expired=False)
 
         mock_update_schedule.assert_called_once_with(challenge)
 
@@ -6132,8 +6157,8 @@ class TestHandleEndDateChange(TestCase):
         """When end_date is changed to the past, trigger cleanup."""
         from datetime import timedelta
 
-        from challenges.models import handle_end_date_change_for_challenge
         from django.utils import timezone
+        from jobs.challenge_updates import apply_change
 
         challenge = MagicMock()
         challenge.is_docker_based = False
@@ -6146,18 +6171,21 @@ class TestHandleEndDateChange(TestCase):
 
         mock_delete_workers.return_value = {"count": 1, "failures": []}
 
-        handle_end_date_change_for_challenge(
-            sender=None, instance=challenge, created=False
+        with patch(
+            "challenges.aws_utils.reconcile_worker_service", return_value=True
+        ) as reconcile:
+            apply_change(challenge, "end_date", expired=True)
+        reconcile.assert_called_once_with(
+            challenge, renewing=False, pending=None
         )
-
         mock_delete_workers.assert_called_once_with([challenge])
 
-    def test_end_date_change_skipped_for_docker_based(self):
-        """Docker-based challenges should be skipped."""
+    def test_docker_deadline_reschedules_ecs_separately_from_eks(self):
+        """Docker workers need the same ECS cleanup schedule."""
         from datetime import timedelta
 
-        from challenges.models import handle_end_date_change_for_challenge
         from django.utils import timezone
+        from jobs.challenge_updates import apply_change
 
         challenge = MagicMock()
         challenge.is_docker_based = True
@@ -6168,14 +6196,20 @@ class TestHandleEndDateChange(TestCase):
         challenge._original_end_date = timezone.now() - timedelta(days=1)
         challenge.end_date = timezone.now() + timedelta(days=60)
 
-        # Should not call any AWS functions
         with patch(
+            "challenges.aws_utils.reconcile_worker_service", return_value=True
+        ), patch(
             "challenges.aws_utils.update_challenge_cleanup_schedule"
-        ) as mock_update:
-            handle_end_date_change_for_challenge(
-                sender=None, instance=challenge, created=False
+        ) as update, patch(
+            "challenges.aws_utils.trigger_eks_node_autoscale"
+        ) as scale:
+            apply_change(challenge, "end_date", expired=False)
+            update.assert_called_once_with(challenge)
+            scale.assert_not_called()
+            apply_change(challenge, "eks", expired=False)
+            scale.assert_called_once_with(
+                challenge.pk, trigger_source="challenge_end_date_changed"
             )
-            mock_update.assert_not_called()
 
     def test_end_date_change_skipped_for_unapproved_challenge_without_workers(
         self,
@@ -6183,8 +6217,8 @@ class TestHandleEndDateChange(TestCase):
         """Unapproved challenges with no workers should be skipped."""
         from datetime import timedelta
 
-        from challenges.models import handle_end_date_change_for_challenge
         from django.utils import timezone
+        from jobs.challenge_updates import apply_change
 
         challenge = MagicMock()
         challenge.is_docker_based = False
@@ -6196,12 +6230,13 @@ class TestHandleEndDateChange(TestCase):
         challenge.end_date = timezone.now() + timedelta(days=60)
 
         with patch("challenges.aws_utils.start_workers") as mock_start:
-            handle_end_date_change_for_challenge(
-                sender=None, instance=challenge, created=False
-            )
+            apply_change(challenge, "end_date", expired=False)
             mock_start.assert_not_called()
 
     @patch("challenges.aws_utils.update_challenge_cleanup_schedule")
+    @patch(
+        "challenges.aws_utils.reconcile_worker_service", lambda challenge: True
+    )
     def test_end_date_change_proceeds_for_unapproved_challenge_with_workers(
         self, mock_update_schedule
     ):
@@ -6209,8 +6244,8 @@ class TestHandleEndDateChange(TestCase):
         testing) should still update the EventBridge schedule."""
         from datetime import timedelta
 
-        from challenges.models import handle_end_date_change_for_challenge
         from django.utils import timezone
+        from jobs.challenge_updates import apply_change
 
         challenge = MagicMock()
         challenge.is_docker_based = False
@@ -6221,9 +6256,7 @@ class TestHandleEndDateChange(TestCase):
         challenge._original_end_date = timezone.now() - timedelta(days=1)
         challenge.end_date = timezone.now() + timedelta(days=60)
 
-        handle_end_date_change_for_challenge(
-            sender=None, instance=challenge, created=False
-        )
+        apply_change(challenge, "end_date", expired=False)
 
         mock_update_schedule.assert_called_once_with(challenge)
 
@@ -6238,7 +6271,7 @@ class TestHandleEndDateChange(TestCase):
         challenge._original_end_date = timezone.now() - timedelta(days=1)
         challenge.end_date = timezone.now() + timedelta(days=60)
 
-        with patch("challenges.aws_utils.start_workers") as mock_start:
+        with patch("jobs.challenge_updates.request_update") as mock_start:
             handle_end_date_change_for_challenge(
                 sender=None, instance=challenge, created=True
             )
@@ -7505,7 +7538,7 @@ class TestWorkerImageHelpers(TestCase):
     @patch.dict(
         "os.environ", {"CELERY_QUEUE_NAME": "evalai-celery"}, clear=False
     )
-    @patch("challenges.aws_utils.JwtToken.objects.get")
+    @patch("challenges.aws_utils.get_working_token")
     @patch("challenges.models.ChallengeEvaluationCluster.objects.get")
     @patch("challenges.utils.get_aws_credentials_for_challenge")
     @patch("challenges.aws_utils.task_definition")
@@ -7523,7 +7556,7 @@ class TestWorkerImageHelpers(TestCase):
             worker_memory=2048,
             ephemeral_storage=21,
         )
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
         mock_task_definition.format.return_value = "{'family': 'queue'}"
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -7537,7 +7570,7 @@ class TestWorkerImageHelpers(TestCase):
     @patch.dict(
         "os.environ", {"CELERY_QUEUE_NAME": "evalai-celery"}, clear=False
     )
-    @patch("challenges.aws_utils.JwtToken.objects.get")
+    @patch("challenges.aws_utils.get_working_token")
     @patch("challenges.models.ChallengeEvaluationCluster.objects.get")
     @patch("challenges.utils.get_aws_credentials_for_challenge")
     @patch("challenges.aws_utils.task_definition_code_upload_worker")
@@ -7564,7 +7597,7 @@ class TestWorkerImageHelpers(TestCase):
             efs_id="efs",
         )
         mock_jwt_get.return_value = MagicMock(refresh_token="token")
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
         mock_task_definition.format.return_value = "{'family': 'queue'}"
         with patch(
             "challenges.aws_utils.load_aws_api_kwargs",
@@ -7577,7 +7610,7 @@ class TestWorkerImageHelpers(TestCase):
     @patch.dict(
         "os.environ", {"CELERY_QUEUE_NAME": "evalai-celery"}, clear=False
     )
-    @patch("challenges.aws_utils.JwtToken.objects.get")
+    @patch("challenges.aws_utils.get_working_token")
     @patch("challenges.models.ChallengeEvaluationCluster.objects.get")
     @patch("challenges.utils.get_aws_credentials_for_challenge")
     @patch("challenges.aws_utils.task_definition_static_code_upload_worker")
@@ -7608,7 +7641,7 @@ class TestWorkerImageHelpers(TestCase):
             efs_id="efs",
         )
         mock_jwt_get.return_value = MagicMock(refresh_token="token")
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
         mock_code_upload_container.format.return_value = "{}"
         mock_submission_container.format.return_value = "{}"
         mock_task_definition.format.return_value = "{'family': 'queue'}"
@@ -7969,7 +8002,7 @@ class TestWorkerImageHelpers(TestCase):
             worker_memory=2048,
             ephemeral_storage=21,
         )
-        mock_get_aws_credentials.return_value = {}
+        mock_get_aws_credentials.return_value = PERMANENT_KEYS
         mock_task_definition.format.return_value = "{'family': 'ecs-safe'}"
 
         with patch(
@@ -8999,8 +9032,7 @@ class TestCreateEKSNodegroupReadsCurrentConfig(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    @patch("challenges.aws_utils.create_service_by_challenge_pk")
-    @patch("challenges.aws_utils.client_token_generator")
+    @patch("challenges.aws_utils.request_code_upload_start")
     @patch("challenges.aws_utils.construct_and_send_eks_cluster_creation_mail")
     @patch("challenges.aws_utils.create_nodegroup_for_challenge")
     @patch("challenges.aws_utils.get_boto3_client")
@@ -9015,8 +9047,7 @@ class TestCreateEKSNodegroupReadsCurrentConfig(unittest.TestCase):
         mock_get_boto3_client,
         mock_create,
         mock_mail,
-        mock_token,
-        mock_service,
+        mock_request_start,
     ):
         stale = MagicMock()
         stale.pk = 1
@@ -9037,8 +9068,7 @@ class TestCreateEKSNodegroupReadsCurrentConfig(unittest.TestCase):
         mock_challenge_model.objects.get.assert_called_once_with(pk=1)
         self.assertIs(mock_create.call_args.args[1], current)
 
-    @patch("challenges.aws_utils.create_service_by_challenge_pk")
-    @patch("challenges.aws_utils.client_token_generator")
+    @patch("challenges.aws_utils.request_code_upload_start")
     @patch("challenges.aws_utils.construct_and_send_eks_cluster_creation_mail")
     @patch("challenges.aws_utils.create_nodegroup_for_challenge")
     @patch("challenges.aws_utils.get_boto3_client")
@@ -9053,8 +9083,7 @@ class TestCreateEKSNodegroupReadsCurrentConfig(unittest.TestCase):
         mock_get_boto3_client,
         mock_create,
         mock_mail,
-        mock_token,
-        mock_service,
+        mock_request_start,
     ):
         stale = MagicMock()
         stale.pk = 1
@@ -9340,6 +9369,9 @@ class TestResolveNodegroupName(unittest.TestCase):
         name = _resolve_nodegroup_name(self.client, 1, self.cluster)
 
         self.assertEqual(name, "live-nodegroup")
+        mock_cluster.objects.filter.assert_called_once_with(
+            pk=self.cluster.pk, nodegroup_name=None
+        )
         mock_cluster.objects.filter.return_value.update.assert_called_once_with(
             nodegroup_name="live-nodegroup"
         )
@@ -9362,6 +9394,9 @@ class TestResolveNodegroupName(unittest.TestCase):
         name = _resolve_nodegroup_name(self.client, 1, self.cluster)
 
         self.assertEqual(name, "live-nodegroup")
+        mock_cluster.objects.filter.assert_called_once_with(
+            pk=self.cluster.pk, nodegroup_name="stale-nodegroup"
+        )
         mock_cluster.objects.filter.return_value.update.assert_called_once_with(
             nodegroup_name="live-nodegroup"
         )
@@ -9702,7 +9737,10 @@ class TestSetLogGroupRetention:
         )
 
         mock_client.put_retention_policy.assert_not_called()
-        mock_logger.exception.assert_called_once_with(error)
+        mock_logger.exception.assert_not_called()
+        mock_logger.warning.assert_called_once_with(
+            "Worker log retention failed (%s)", "ClientError"
+        )
 
     def test_logs_and_continues_when_retention_cannot_be_set(
         self, mock_settings, mock_get_boto3_client, mock_logger
@@ -9717,7 +9755,10 @@ class TestSetLogGroupRetention:
             "challenge-pk-1-production-workers", "us-east-1"
         )
 
-        mock_logger.exception.assert_called_once_with(error)
+        mock_logger.exception.assert_not_called()
+        mock_logger.warning.assert_called_once_with(
+            "Worker log retention failed (%s)", "ClientError"
+        )
 
     def test_does_nothing_without_a_client(
         self, mock_settings, mock_get_boto3_client, mock_logger
@@ -11058,8 +11099,7 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
         )
 
     @patch("challenges.aws_utils.start_on_demand_fallback_sync")
-    @patch("challenges.aws_utils.create_service_by_challenge_pk")
-    @patch("challenges.aws_utils.client_token_generator")
+    @patch("challenges.aws_utils.request_code_upload_start")
     @patch("challenges.aws_utils.construct_and_send_eks_cluster_creation_mail")
     @patch("challenges.aws_utils.create_nodegroup_for_challenge")
     @patch("challenges.aws_utils.get_boto3_client")
@@ -11074,8 +11114,7 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
         mock_get_boto3_client,
         mock_create,
         mock_mail,
-        mock_token,
-        mock_service,
+        mock_request_start,
         mock_sync,
     ):
         self.challenge.title = "Test Challenge"
@@ -11094,4 +11133,229 @@ class TestOnDemandFallbackNodegroup(unittest.TestCase):
         self.assertEqual(kwargs["instance_types"], ["g4dn.xlarge"])
         self.assertEqual(kwargs["configured_instance_types"], ["g4dn.xlarge"])
         # Spot submissions still run without the fallback.
-        mock_service.assert_called_once()
+        mock_request_start.assert_called_once_with(self.challenge.pk)
+
+
+class TestWorkersWithoutPermanentKeys(TestCase):
+    """A server that uses its IAM role has no keys to copy into a worker."""
+
+    NO_KEYS = {"AWS_ACCESS_KEY_ID": None, "AWS_SECRET_ACCESS_KEY": None}
+
+    def build(self, challenge_keys, evalai_keys, **fields):
+        challenge = MagicMock(pk=1, **fields)
+        with patch.dict(
+            "os.environ", {"CELERY_QUEUE_NAME": "evalai-celery"}
+        ), patch.dict(aws_utils.aws_keys, evalai_keys), patch(
+            "challenges.utils.get_aws_credentials_for_challenge",
+            return_value=challenge_keys,
+        ):
+            return build_task_definition_dict(
+                challenge, "queue", image_settings={}
+            )
+
+    def test_no_worker_definition_is_built(self):
+        task_def, error = self.build(
+            self.NO_KEYS, self.NO_KEYS, is_docker_based=False
+        )
+
+        self.assertIsNone(task_def)
+        self.assertEqual(error["Error"], aws_utils.WORKER_KEYS_MISSING)
+
+    def test_host_keys_do_not_stand_in_for_evalai_keys(self):
+        _, error = self.build(
+            PERMANENT_KEYS,
+            self.NO_KEYS,
+            is_docker_based=True,
+            is_static_dataset_code_upload=True,
+        )
+
+        self.assertEqual(error["Error"], aws_utils.WORKER_KEYS_MISSING)
+
+    def build_with_role(
+        self,
+        role="role-arn",
+        secret="secret-arn",
+        challenge_keys=None,
+        **fields,
+    ):
+        with patch.multiple(
+            aws_utils, WORKER_TASK_ROLE_ARN=role, WORKER_SECRET_ARN=secret
+        ), patch.dict(
+            aws_utils.COMMON_SETTINGS_DICT,
+            RDS_USERNAME="site-login",
+            # A quote would end the string in the definition's template.
+            RDS_PASSWORD='site-"password',
+            SECRET_KEY="site-signing-key",
+            EMAIL_HOST_USER="site-mail-user",
+            EMAIL_HOST_PASSWORD="site-mail-password",
+        ):
+            fields.setdefault("use_host_credentials", False)
+            fields.setdefault("use_host_sqs", False)
+            fields.setdefault("is_docker_based", False)
+            return self.build(
+                challenge_keys or {**aws_utils.aws_keys, **PERMANENT_KEYS},
+                self.NO_KEYS,
+                worker_cpu_cores=512,
+                worker_memory=1024,
+                ephemeral_storage=21,
+                **fields,
+            )
+
+    def test_worker_with_a_role_gets_no_copied_credentials(self):
+        definition, error = self.build_with_role()
+
+        self.assertIsNone(error)
+        self.assertEqual(definition["taskRoleArn"], "role-arn")
+        (container,) = definition["containerDefinitions"]
+        self.assertEqual(
+            container["secrets"],
+            [
+                {"name": name, "valueFrom": f"secret-arn:{name}::"}
+                for name in ("RDS_USERNAME", "RDS_PASSWORD", "SECRET_KEY")
+            ],
+        )
+        environment = {v["name"]: v["value"] for v in container["environment"]}
+        # ECS rejects a name that is in both lists.
+        self.assertFalse(
+            set(environment) & {v["name"] for v in container["secrets"]}
+        )
+        self.assertNotIn("AWS_ACCESS_KEY_ID", environment)
+        # Nor can it queue work for the website.
+        self.assertNotIn("CELERY_QUEUE_NAME", environment)
+        self.assertEqual(environment["WORKER_HAS_OWN_ROLE"], "1")
+        self.assertNotIn("site-", json.dumps(definition))
+        self.assertNotIn(
+            PERMANENT_KEYS["AWS_SECRET_ACCESS_KEY"], json.dumps(definition)
+        )
+
+    def test_worker_with_a_role_logs_where_its_role_allows(self):
+        with patch.dict(aws_utils.aws_keys, AWS_REGION="eu-west-1"):
+            definition, _ = self.build_with_role()
+
+        (container,) = definition["containerDefinitions"]
+        self.assertEqual(
+            container["logConfiguration"]["options"]["awslogs-region"],
+            "eu-west-1",
+        )
+
+    def test_incomplete_role_settings_are_refused(self):
+        for settings_ in (
+            {"role": ""},
+            {"secret": ""},
+            {"use_host_credentials": True},
+            {"use_host_sqs": True},
+        ):
+            with self.subTest(settings_):
+                definition, error = self.build_with_role(**settings_)
+                self.assertIsNone(definition)
+                self.assertEqual(
+                    error["Error"], aws_utils.WORKER_ROLE_UNUSABLE
+                )
+
+    def build_code_upload(self, challenge_keys, static=True, **fields):
+        """Build it on a server whose scoring workers have their own role."""
+        cluster = MagicMock(
+            cluster_endpoint="endpoint", cluster_ssl="ssl", efs_id="efs"
+        )
+        cluster.name = "cluster"
+        with patch(
+            "challenges.models.ChallengeEvaluationCluster.objects.get",
+            return_value=cluster,
+        ), patch(
+            "challenges.aws_utils.get_working_token",
+            return_value=MagicMock(refresh_token="host-token"),
+        ):
+            return self.build_with_role(
+                challenge_keys=challenge_keys,
+                is_docker_based=True,
+                is_static_dataset_code_upload=static,
+                **fields,
+            )
+
+    def test_static_code_upload_scores_with_the_worker_role(self):
+        host_keys = {**aws_utils.aws_keys, **PERMANENT_KEYS}
+        definition, error = self.build_code_upload(
+            host_keys, use_host_credentials=True
+        )
+
+        self.assertIsNone(error)
+        self.assertEqual(definition["taskRoleArn"], "role-arn")
+        launcher, scorer = definition["containerDefinitions"]
+        self.assertEqual(launcher["name"], "code_upload_worker_queue")
+        self.assertEqual(scorer["name"], "worker_queue")
+
+        # Only the container that starts Jobs can use the cluster.
+        environment = {v["name"]: v["value"] for v in launcher["environment"]}
+        self.assertEqual(
+            environment["AWS_SECRET_ACCESS_KEY"],
+            PERMANENT_KEYS["AWS_SECRET_ACCESS_KEY"],
+        )
+        self.assertNotIn("secrets", launcher)
+        self.assertNotIn(
+            PERMANENT_KEYS["AWS_SECRET_ACCESS_KEY"], json.dumps(scorer)
+        )
+        self.assertNotIn("host-token", json.dumps(scorer))
+
+        environment = {v["name"]: v["value"] for v in scorer["environment"]}
+        self.assertNotIn("AWS_ACCESS_KEY_ID", environment)
+        self.assertNotIn("CELERY_QUEUE_NAME", environment)
+        self.assertEqual(environment["WORKER_HAS_OWN_ROLE"], "1")
+        self.assertEqual(
+            [v["name"] for v in scorer["secrets"]],
+            ["RDS_USERNAME", "RDS_PASSWORD", "SECRET_KEY"],
+        )
+        self.assertNotIn("site-", json.dumps(definition))
+
+    def test_both_code_upload_containers_log_in_the_worker_region(self):
+        with patch.dict(aws_utils.aws_keys, {"AWS_REGION": "eu-west-1"}):
+            definition, error = self.build_code_upload(
+                {**aws_utils.aws_keys, **PERMANENT_KEYS},
+                use_host_credentials=True,
+            )
+
+        self.assertIsNone(error)
+        self.assertEqual(
+            [
+                c["logConfiguration"]["options"]["awslogs-region"]
+                for c in definition["containerDefinitions"]
+            ],
+            ["eu-west-1", "eu-west-1"],
+        )
+
+    def test_code_upload_still_needs_keys_for_its_cluster(self):
+        for static in (True, False):
+            with self.subTest(static=static):
+                definition, error = self.build_code_upload(
+                    self.NO_KEYS, static=static
+                )
+                self.assertIsNone(definition)
+                self.assertEqual(error["Error"], aws_utils.WORKER_KEYS_MISSING)
+
+    def test_code_upload_without_scoring_gets_no_role(self):
+        definition, error = self.build_code_upload(
+            {**aws_utils.aws_keys, **PERMANENT_KEYS},
+            static=False,
+            use_host_credentials=True,
+        )
+
+        self.assertIsNone(error)
+        self.assertNotIn("taskRoleArn", definition)
+        (launcher,) = definition["containerDefinitions"]
+        self.assertNotIn("secrets", launcher)
+        self.assertNotIn("site-", json.dumps(definition))
+
+    def test_static_code_upload_with_a_host_queue_is_refused(self):
+        definition, error = self.build_code_upload(
+            {**aws_utils.aws_keys, **PERMANENT_KEYS}, use_host_sqs=True
+        )
+
+        self.assertIsNone(definition)
+        self.assertEqual(error["Error"], aws_utils.WORKER_ROLE_UNUSABLE)
+
+    @patch("challenges.aws_utils.get_boto3_client")
+    def test_no_ec2_worker_is_started(self, mock_client):
+        with patch.dict(aws_utils.aws_keys, self.NO_KEYS):
+            result = create_ec2_instance(MagicMock(ec2_instance_id=""))
+
+        self.assertEqual(result, {"error": aws_utils.WORKER_KEYS_MISSING})
+        mock_client.assert_not_called()

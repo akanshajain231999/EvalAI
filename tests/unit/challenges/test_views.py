@@ -10,6 +10,7 @@ from datetime import timedelta
 from os.path import join
 from smtplib import SMTPException
 from urllib.parse import urlencode
+from uuid import uuid4
 
 import boto3
 import mock
@@ -33,6 +34,7 @@ from challenges.models import (
 from challenges.serializers import HOST_ONLY_CHALLENGE_FIELDS
 from django.conf import settings
 from django.contrib.auth.models import User
+from django.core.cache import cache
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import connection
 from django.test import override_settings
@@ -1904,6 +1906,26 @@ class PauseChallengeSubmissionsTest(BaseAPITestClass):
         self.assertEqual(response.data["is_submission_paused"], False)
         self.challenge.refresh_from_db()
         self.assertFalse(self.challenge.is_submission_paused)
+
+    def test_pause_page_changes_only_the_pause_setting(self):
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            approved_by_admin=False
+        )
+        title = self.challenge.title
+        response = self.client.post(
+            self.url,
+            {
+                "is_submission_paused": True,
+                "approved_by_admin": True,
+                "title": "Changed",
+            },
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.challenge.refresh_from_db()
+        self.assertTrue(self.challenge.is_submission_paused)
+        self.assertFalse(self.challenge.approved_by_admin)
+        self.assertEqual(self.challenge.title, title)
 
     def test_pause_challenge_submissions_missing_field(self):
         response = self.client.post(self.url, {}, format="json")
@@ -4254,7 +4276,6 @@ class GetChallengePhaseTest(BaseChallengePhaseClass):
                 "is_partial_submission_evaluation_enabled": self.challenge_phase.is_partial_submission_evaluation_enabled,  # noqa: C0301
                 "allowed_submission_file_types": self.challenge_phase.allowed_submission_file_types,  # noqa: C0301
                 "default_submission_meta_attributes": self.challenge_phase.default_submission_meta_attributes,  # noqa: C0301
-                "allowed_email_ids": self.challenge_phase.allowed_email_ids,
                 "is_submission_public": self.challenge_phase.is_submission_public,  # noqa: C0301
                 "disable_logs": self.challenge_phase.disable_logs,
                 "submission_artifact_retention_policy": self.challenge_phase.submission_artifact_retention_policy,
@@ -4700,7 +4721,6 @@ class GetParticularChallengePhase(BaseChallengePhaseClass):  # pylint: disable=t
             "is_partial_submission_evaluation_enabled": self.challenge_phase.is_partial_submission_evaluation_enabled,  # noqa: C0301
             "allowed_submission_file_types": self.challenge_phase.allowed_submission_file_types,  # noqa: C0301
             "default_submission_meta_attributes": self.challenge_phase.default_submission_meta_attributes,  # noqa: C0301
-            "allowed_email_ids": self.challenge_phase.allowed_email_ids,
             "is_submission_public": self.challenge_phase.is_submission_public,
             "disable_logs": self.challenge_phase.disable_logs,
             "submission_artifact_retention_policy": self.challenge_phase.submission_artifact_retention_policy,
@@ -5664,6 +5684,28 @@ class CreateChallengeUsingZipFile(APITestCase):  # pylint: disable=too-many-inst
                 )
             )
             self.assertTrue(max_con == 3)
+
+    @responses.activate
+    def test_a_failed_zip_download_does_not_log_its_link(self):
+        responses.add(responses.POST, settings.SLACK_WEB_HOOK_URL, status=200)
+        with mock.patch(
+            "challenges.views.requests.get",
+            side_effect=requests.ConnectionError("X-Amz-Signature=secret"),
+        ), self.assertLogs("challenges.views", level="ERROR") as logs:
+            response = self.client.post(
+                reverse_lazy(
+                    "challenges:create_challenge_using_zip_file",
+                    kwargs={
+                        "challenge_host_team_pk": self.challenge_host_team.pk
+                    },
+                ),
+                {"zip_configuration": self.input_zip_file},
+                format="multipart",
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_406_NOT_ACCEPTABLE)
+        self.assertIn("(ConnectionError)", "".join(logs.output))
+        self.assertNotIn("secret", "".join(logs.output))
 
     @responses.activate
     def test_create_challenge_using_zip_file_success(self):
@@ -6792,6 +6834,239 @@ class GetOrUpdateChallengePhaseSplitTest(BaseChallengePhaseSplitClass):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
 
 
+class OtherChallengeHostTest(BaseChallengePhaseSplitClass):
+    """Hosting one challenge gives no rights over another challenge."""
+
+    def setUp(self):
+        super().setUp()
+        self.other_host = User.objects.create(
+            username="otherhost", email="otherhost@test.com"
+        )
+        EmailAddress.objects.create(
+            user=self.other_host,
+            email=self.other_host.email,
+            primary=True,
+            verified=True,
+        )
+        team = ChallengeHostTeam.objects.create(
+            team_name="Another Host Team", created_by=self.other_host
+        )
+        ChallengeHost.objects.create(
+            user=self.other_host,
+            team_name=team,
+            status=ChallengeHost.ACCEPTED,
+            permissions=ChallengeHost.ADMIN,
+        )
+        dates = {
+            "start_date": timezone.now() - timedelta(days=2),
+            "end_date": timezone.now() + timedelta(days=1),
+        }
+        self.other_phase = ChallengePhase.objects.create(
+            name="Other Phase",
+            challenge=Challenge.objects.create(
+                title="Other Challenge", creator=team, **dates
+            ),
+            **dates,
+        )
+        self.other_split = ChallengePhaseSplit.objects.create(
+            challenge_phase=self.other_phase,
+            dataset_split=DatasetSplit.objects.create(
+                name="Other Split", codename="other-split"
+            ),
+            leaderboard=Leaderboard.objects.create(schema={"labels": ["a"]}),
+        )
+        self.client.force_authenticate(user=self.other_host)
+
+    def patch(self, name, pk, data):
+        kwarg = name.replace("get_or_update_", "") + "_pk"
+        return self.client.patch(
+            reverse_lazy(f"challenges:{name}", kwargs={kwarg: pk}),
+            data,
+            format="json",
+        )
+
+    def patch_split(self, split, data):
+        return self.patch(
+            "get_or_update_challenge_phase_split", split.pk, data
+        )
+
+    def test_cannot_change_a_split_of_another_challenge(self):
+        split = self.challenge_phase_split_host
+        response = self.patch_split(
+            split, {"visibility": ChallengePhaseSplit.PUBLIC}
+        )
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        split.refresh_from_db()
+        self.assertEqual(split.visibility, ChallengePhaseSplit.HOST)
+
+    def test_cannot_change_a_dataset_split_of_another_challenge(self):
+        response = self.patch(
+            "get_or_update_dataset_split",
+            self.dataset_split.pk,
+            {"name": "Changed"},
+        )
+        self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.dataset_split.refresh_from_db()
+        self.assertEqual(self.dataset_split.name, "Test Dataset Split")
+
+    def test_cannot_link_own_split_to_another_challenge(self):
+        for field in ("challenge_phase", "leaderboard", "dataset_split"):
+            with self.subTest(field=field):
+                before = getattr(self.other_split, field)
+                response = self.patch_split(
+                    self.other_split, {field: getattr(self, field).pk}
+                )
+                self.assertEqual(
+                    response.status_code, status.HTTP_401_UNAUTHORIZED
+                )
+                self.other_split.refresh_from_db()
+                self.assertEqual(getattr(self.other_split, field), before)
+
+    def test_cannot_create_a_split_linked_to_another_challenge(self):
+        own = {
+            "challenge_phase": self.other_phase.pk,
+            "leaderboard": self.other_split.leaderboard.pk,
+            "dataset_split": self.other_split.dataset_split.pk,
+        }
+        url = reverse_lazy("challenges:create_challenge_phase_split")
+        count = ChallengePhaseSplit.objects.count()
+        for field in own:
+            with self.subTest(field=field):
+                data = [own, {**own, field: getattr(self, field).pk}]
+                response = self.client.post(url, data, format="json")
+                self.assertEqual(
+                    response.status_code, status.HTTP_401_UNAUTHORIZED
+                )
+                self.assertEqual(ChallengePhaseSplit.objects.count(), count)
+
+    def test_cannot_change_a_phase_through_own_pause_page(self):
+        response = self.client.post(
+            reverse_lazy(
+                "challenges:pause_challenge_phase_submissions",
+                kwargs={
+                    "challenge_pk": self.other_phase.challenge_id,
+                    "challenge_phase_pk": self.challenge_phase.pk,
+                },
+            ),
+            {"is_submission_paused": True, "is_public": True},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.challenge_phase.refresh_from_db()
+        self.assertFalse(self.challenge_phase.is_submission_paused)
+        self.assertFalse(self.challenge_phase.is_public)
+
+    def test_pause_page_changes_only_the_pause_setting(self):
+        response = self.client.post(
+            reverse_lazy(
+                "challenges:pause_challenge_phase_submissions",
+                kwargs={
+                    "challenge_pk": self.other_phase.challenge_id,
+                    "challenge_phase_pk": self.other_phase.pk,
+                },
+            ),
+            {"is_submission_paused": True, "name": "Changed"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.other_phase.refresh_from_db()
+        self.assertTrue(self.other_phase.is_submission_paused)
+        self.assertEqual(self.other_phase.name, "Other Phase")
+
+    def test_cannot_approve_or_disapprove_teams(self):
+        approved = self.challenge.approved_participant_teams
+        own_team = ParticipantTeam.objects.create(
+            team_name="Own Team", created_by=self.other_host
+        )
+        self.challenge.participant_teams.add(own_team, self.participant_team)
+        approved.add(self.participant_team)
+        for name, team in (
+            ("add_participant_team_to_approved_list", own_team),
+            (
+                "remove_participant_team_from_approved_list",
+                self.participant_team,
+            ),
+        ):
+            with self.subTest(name=name):
+                response = self.client.post(
+                    reverse_lazy(
+                        f"challenges:{name}",
+                        kwargs={
+                            "challenge_pk": self.challenge.pk,
+                            "participant_team_pk": team.pk,
+                        },
+                    )
+                )
+                self.assertEqual(
+                    response.status_code, status.HTTP_401_UNAUTHORIZED
+                )
+        self.assertEqual(list(approved.all()), [self.participant_team])
+
+    def test_shared_items_need_a_host_of_every_challenge(self):
+        ChallengePhaseSplit.objects.create(
+            challenge_phase=self.other_phase,
+            dataset_split=self.dataset_split,
+            leaderboard=self.leaderboard,
+        )
+        for name, pk, data in (
+            (
+                "get_or_update_leaderboard",
+                self.leaderboard.pk,
+                {"schema": json.dumps({"labels": ["changed"]})},
+            ),
+            (
+                "get_or_update_dataset_split",
+                self.dataset_split.pk,
+                {"name": "Changed"},
+            ),
+        ):
+            with self.subTest(name=name):
+                response = self.patch(name, pk, data)
+                self.assertEqual(
+                    response.status_code, status.HTTP_401_UNAUTHORIZED
+                )
+
+    def test_host_can_change_and_create_own_splits(self):
+        leaderboard = Leaderboard.objects.create(schema={"labels": ["b"]})
+        response = self.patch_split(
+            self.other_split,
+            {
+                "visibility": ChallengePhaseSplit.HOST,
+                "leaderboard": leaderboard.pk,
+            },
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["leaderboard"], leaderboard.pk)
+        for name, pk, data in (
+            (
+                "get_or_update_leaderboard",
+                leaderboard.pk,
+                {"schema": json.dumps({"labels": ["c"]})},
+            ),
+            (
+                "get_or_update_dataset_split",
+                self.other_split.dataset_split.pk,
+                {"name": "Changed"},
+            ),
+        ):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    self.patch(name, pk, data).status_code, status.HTTP_200_OK
+                )
+        response = self.client.post(
+            reverse_lazy("challenges:create_challenge_phase_split"),
+            [
+                {
+                    "challenge_phase": self.other_phase.pk,
+                    "leaderboard": leaderboard.pk,
+                    "dataset_split": self.other_split.dataset_split.pk,
+                }
+            ],
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+
+
 class StarChallengesTest(BaseAPITestClass):
     def setUp(self):
         super().setUp()
@@ -7149,6 +7424,101 @@ class GetChallengePhaseByPkTest(BaseChallengePhaseClass):
         response = self.client.get(self.url, {})
         self.assertEqual(response.data, expected)
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+
+class HiddenPhaseReadersTest(BaseChallengePhaseClass):
+    """A phase that is not public does not exist for other readers."""
+
+    def setUp(self):
+        super().setUp()
+        self.staff_user = User.objects.create(
+            username="staffuser", email="staff@test.com", is_staff=True
+        )
+        self.other_host = User.objects.create(
+            username="otherhost", email="otherhost@test.com"
+        )
+        for user in (self.staff_user, self.other_host):
+            EmailAddress.objects.create(
+                user=user, email=user.email, primary=True, verified=True
+            )
+        ChallengeHost.objects.create(
+            user=self.other_host,
+            team_name=ChallengeHostTeam.objects.create(
+                team_name="Another Host Team", created_by=self.other_host
+            ),
+            status=ChallengeHost.ACCEPTED,
+            permissions=ChallengeHost.ADMIN,
+        )
+
+    def responses(self, pk, slug):
+        """Read one phase through each page that returns a single phase."""
+        return {
+            name: self.client.get(
+                reverse_lazy(f"challenges:{name}", kwargs=kwargs)
+            )
+            for name, kwargs in (
+                ("get_challenge_phase_by_pk", {"pk": pk}),
+                ("get_challenge_phase_by_slug", {"slug": slug}),
+                (
+                    "get_challenge_phase_detail",
+                    {"challenge_pk": self.challenge.pk, "pk": pk},
+                ),
+            )
+        }
+
+    def test_others_get_the_answer_for_a_missing_phase(self):
+        hidden = self.private_challenge_phase
+        missing = str(hidden.pk + 1000)
+        for user in (None, self.participant_user, self.other_host):
+            self.client.force_authenticate(user=user)
+            for_hidden = self.responses(hidden.pk, hidden.slug)
+            for_missing = self.responses(missing, "missing-slug")
+            for name, response in for_hidden.items():
+                with self.subTest(user=user, page=name):
+                    self.assertEqual(
+                        response.status_code, for_missing[name].status_code
+                    )
+                    self.assertGreaterEqual(response.status_code, 400)
+                    self.assertEqual(
+                        response.content.decode()
+                        .replace(hidden.slug, "missing-slug")
+                        .replace(str(hidden.pk), missing),
+                        for_missing[name].content.decode(),
+                    )
+
+    def test_hosts_and_staff_read_a_hidden_phase(self):
+        hidden = self.private_challenge_phase
+        for user in (self.user, self.staff_user):
+            self.client.force_authenticate(user=user)
+            for name, response in self.responses(
+                hidden.pk, hidden.slug
+            ).items():
+                with self.subTest(user=user.username, page=name):
+                    self.assertEqual(response.status_code, status.HTTP_200_OK)
+                    self.assertEqual(response.data["name"], hidden.name)
+
+    def test_everyone_reads_a_public_phase(self):
+        phase = self.challenge_phase
+        for user in (None, self.participant_user, self.other_host):
+            self.client.force_authenticate(user=user)
+            for name, response in self.responses(phase.pk, phase.slug).items():
+                with self.subTest(user=user, page=name):
+                    self.assertEqual(response.status_code, status.HTTP_200_OK)
+                    self.assertEqual(response.data["name"], phase.name)
+
+    def test_host_can_change_and_delete_a_hidden_phase(self):
+        url = reverse_lazy(
+            "challenges:get_challenge_phase_detail",
+            kwargs={
+                "challenge_pk": self.challenge.pk,
+                "pk": self.private_challenge_phase.pk,
+            },
+        )
+        response = self.client.patch(url, {"name": "Renamed"})
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.data["name"], "Renamed")
+        response = self.client.delete(url)
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
 
 
 class GetChallengePhasesByChallengePkTest(BaseChallengePhaseClass):
@@ -7733,6 +8103,142 @@ class TestAllowedEmailIds(BaseChallengePhaseClass):
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
 
 
+class AllowedEmailIdsReadersTest(BaseChallengePhaseClass):
+    """Only a challenge's hosts and staff may read who is allowed to submit."""
+
+    def setUp(self):
+        super().setUp()
+        self.staff_user = User.objects.create(
+            username="staffuser", email="staff@test.com", is_staff=True
+        )
+        EmailAddress.objects.create(
+            user=self.staff_user,
+            email="staff@test.com",
+            primary=True,
+            verified=True,
+        )
+        self.phases = [self.challenge_phase, self.private_challenge_phase]
+        for phase in self.phases:
+            phase.allowed_email_ids = ["invited@example.com"]
+            phase.save()
+
+    def phase_urls(self, phase):
+        return [
+            reverse_lazy(
+                "challenges:get_challenge_phase_by_pk", kwargs={"pk": phase.pk}
+            ),
+            reverse_lazy(
+                "challenges:get_challenge_phase_by_slug",
+                kwargs={"slug": phase.slug},
+            ),
+            reverse_lazy(
+                "challenges:get_challenge_phase_detail",
+                kwargs={"challenge_pk": self.challenge.pk, "pk": phase.pk},
+            ),
+        ]
+
+    def list_url(self):
+        return reverse_lazy(
+            "challenges:get_challenge_phase_list",
+            kwargs={"challenge_pk": self.challenge.pk},
+        )
+
+    def emails_url(self, phase):
+        return reverse_lazy(
+            "challenges:get_or_update_allowed_email_ids",
+            kwargs={"challenge_pk": self.challenge.pk, "phase_pk": phase.pk},
+        )
+
+    def test_others_cannot_read_them_on_phase_pages(self):
+        for user in (None, self.participant_user):
+            self.client.force_authenticate(user=user)
+            for phase in self.phases:
+                for url in self.phase_urls(phase):
+                    with self.subTest(user=user, url=str(url)):
+                        response = self.client.get(url)
+                        self.assertNotIn("allowed_email_ids", response.data)
+                        self.assertNotIn(
+                            "invited@example.com", response.content.decode()
+                        )
+                        if phase.is_public:
+                            self.assertEqual(response.data["name"], phase.name)
+
+    def test_others_cannot_read_them_in_the_phase_list(self):
+        for user in (None, self.participant_user):
+            with self.subTest(user=user):
+                self.client.force_authenticate(user=user)
+                response = self.client.get(self.list_url())
+                self.assertEqual(len(response.data["results"]), 1)
+                self.assertNotContains(response, "invited@example.com")
+
+    def test_others_cannot_read_the_emails_page(self):
+        for user, expected in (
+            (None, status.HTTP_401_UNAUTHORIZED),
+            (self.participant_user, status.HTTP_403_FORBIDDEN),
+        ):
+            for phase in self.phases:
+                with self.subTest(user=user, phase=phase.name):
+                    self.client.force_authenticate(user=user)
+                    response = self.client.get(self.emails_url(phase))
+                    self.assertNotIn(
+                        "invited@example.com", response.content.decode()
+                    )
+                    self.assertEqual(response.status_code, expected)
+
+    def test_hosts_and_staff_can_read_them(self):
+        for user in (self.user, self.staff_user):
+            self.client.force_authenticate(user=user)
+            for phase in self.phases:
+                urls = self.phase_urls(phase) + [self.emails_url(phase)]
+                for url in urls:
+                    with self.subTest(user=user.username, url=str(url)):
+                        response = self.client.get(url)
+                        self.assertEqual(
+                            response.data["allowed_email_ids"],
+                            ["invited@example.com"],
+                        )
+            response = self.client.get(self.list_url())
+            for row in response.data["results"]:
+                self.assertEqual(
+                    row["allowed_email_ids"], ["invited@example.com"]
+                )
+
+    def test_host_of_another_challenge_cannot_read_them(self):
+        team = ChallengeHostTeam.objects.create(
+            team_name="Another Host Team", created_by=self.participant_user
+        )
+        ChallengeHost.objects.create(
+            user=self.participant_user,
+            team_name=team,
+            status=ChallengeHost.ACCEPTED,
+            permissions=ChallengeHost.ADMIN,
+        )
+        self.client.force_authenticate(user=self.participant_user)
+        for url in self.phase_urls(self.challenge_phase):
+            self.assertNotContains(self.client.get(url), "invited@example.com")
+        response = self.client.get(self.emails_url(self.challenge_phase))
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_list_makes_no_extra_query_per_phase(self):
+        def queries():
+            with CaptureQueriesContext(connection) as captured:
+                self.client.get(self.list_url())
+            return len(captured)
+
+        before = queries()
+        for number in range(3):
+            ChallengePhase.objects.create(
+                name=f"Phase {number}",
+                challenge=self.challenge,
+                is_public=True,
+                codename=f"extra-{number}",
+                slug=f"extra-{number}",
+                start_date=timezone.now() - timedelta(days=2),
+                end_date=timezone.now() + timedelta(days=1),
+            )
+        self.assertEqual(queries(), before)
+
+
 class ChallengeSendApprovalRequestTest(BaseAPITestClass):
     @responses.activate
     def test_request_challenge_approval_when_challenge_has_finished_submissions(  # noqa: C0301
@@ -8260,9 +8766,7 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
             "challenges:create_or_update_github_challenge",
             kwargs={"challenge_host_team_pk": self.challenge_host_team.pk},
         )
-        with mock.patch("challenges.views.requests.get") as download:
-            download.return_value.status_code = 200
-            download.return_value.content = self.test_zip_file.read()
+        with mock.patch("challenges.views.extract_zip_file") as extract:
             response = self.client.post(
                 url,
                 {
@@ -8272,7 +8776,7 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
                 format="multipart",
             )
         self.assertEqual(response.status_code, status.HTTP_401_UNAUTHORIZED)
-        download.assert_not_called()
+        extract.assert_not_called()
         self.assertFalse(ChallengeConfiguration.objects.exists())
 
     def test_create_challenge_using_github_success(self):
@@ -8281,25 +8785,19 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
             kwargs={"challenge_host_team_pk": self.challenge_host_team.pk},
         )
 
-        with mock.patch("challenges.views.requests.get") as m:
-            resp = mock.Mock()
-            resp.content = self.test_zip_file.read()
-            resp.status_code = 200
-            m.return_value = resp
-            response = self.client.post(
-                self.url,
-                {
-                    "GITHUB_REPOSITORY": "https://github.com/yourusername/repository",  # noqa: C0301
-                    "zip_configuration": self.input_zip_file,
-                },
-                format="multipart",
-            )
-            expected = {
-                "Success": "Challenge Challenge Title has been created successfully and sent for review to EvalAI Admin."  # noqa: C0301
-            }
-
-            self.assertEqual(response.status_code, 201)
-            self.assertEqual(response.json(), expected)
+        response = self.client.post(
+            self.url,
+            {
+                "GITHUB_REPOSITORY": "https://github.com/yourusername/repository",  # noqa: C0301
+                "zip_configuration": self.test_zip_file,
+            },
+            format="multipart",
+        )
+        expected = {
+            "Success": "Challenge Challenge Title has been created successfully and sent for review to EvalAI Admin."  # noqa: C0301
+        }
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json(), expected)
         self.assertEqual(Challenge.objects.count(), 1)
         self.assertEqual(DatasetSplit.objects.count(), 1)
         self.assertEqual(Leaderboard.objects.count(), 1)
@@ -8326,21 +8824,15 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
         github_repository = "https://github.com/yourusername/repository"
 
         # First push - create challenge
-        with mock.patch("challenges.views.requests.get") as m:
-            resp = mock.Mock()
-            resp.content = self.test_zip_file.read()
-            resp.status_code = 200
-            m.return_value = resp
-            response = self.client.post(
-                self.url,
-                {
-                    "GITHUB_REPOSITORY": github_repository,
-                    "zip_configuration": self.input_zip_file,
-                },
-                format="multipart",
-            )
-            self.assertEqual(response.status_code, 201)
-
+        response = self.client.post(
+            self.url,
+            {
+                "GITHUB_REPOSITORY": github_repository,
+                "zip_configuration": self.test_zip_file,
+            },
+            format="multipart",
+        )
+        self.assertEqual(response.status_code, 201)
         # Verify challenge and ChallengeConfiguration were created
         challenge = Challenge.objects.get(github_repository=github_repository)
         initial_challenge_configs = ChallengeConfiguration.objects.filter(
@@ -8364,33 +8856,21 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
                 content_type="application/zip",
             )
 
-        input_zip_file_2 = SimpleUploadedFile(
-            "test_sample.zip",
-            b"Dummy File Content",
-            content_type="application/zip",
+        response = self.client.post(
+            self.url,
+            {
+                "GITHUB_REPOSITORY": github_repository,
+                "zip_configuration": test_zip_file_2,
+            },
+            format="multipart",
         )
-
-        with mock.patch("challenges.views.requests.get") as m:
-            resp = mock.Mock()
-            resp.content = test_zip_file_2.read()
-            resp.status_code = 200
-            m.return_value = resp
-            response = self.client.post(
-                self.url,
-                {
-                    "GITHUB_REPOSITORY": github_repository,
-                    "zip_configuration": input_zip_file_2,
-                },
-                format="multipart",
+        self.assertEqual(response.status_code, 200)
+        expected = {
+            "Success": (
+                "The challenge Challenge Title has been updated successfully"
             )
-            self.assertEqual(response.status_code, 200)
-            expected = {
-                "Success": (
-                    "The challenge Challenge Title has been updated successfully"
-                )
-            }
-            self.assertEqual(response.json(), expected)
-
+        }
+        self.assertEqual(response.json(), expected)
         # Verify that there's still only one ChallengeConfiguration
         # and it's the same one (updated, not a new one)
         updated_challenge_configs = ChallengeConfiguration.objects.filter(
@@ -8438,19 +8918,14 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
             )
 
         # First push - create challenge with 4 phase splits
-        with mock.patch("challenges.views.requests.get") as m:
-            resp = mock.Mock()
-            resp.content = test_zip_multi_splits.read()
-            resp.status_code = 200
-            m.return_value = resp
-            response = self.client.post(
-                self.url,
-                {
-                    "GITHUB_REPOSITORY": github_repository,
-                    "zip_configuration": self.input_zip_file,
-                },
-                format="multipart",
-            )
+        response = self.client.post(
+            self.url,
+            {
+                "GITHUB_REPOSITORY": github_repository,
+                "zip_configuration": test_zip_multi_splits,
+            },
+            format="multipart",
+        )
         self.assertEqual(
             response.status_code,
             201,
@@ -8474,24 +8949,14 @@ class CreateOrUpdateGithubChallengeTest(APITestCase):  # pylint: disable=attribu
             )
 
         with CaptureQueriesContext(connection) as context:
-            with mock.patch("challenges.views.requests.get") as m:
-                resp = mock.Mock()
-                resp.content = test_zip_multi_splits_2.read()
-                resp.status_code = 200
-                m.return_value = resp
-                response = self.client.post(
-                    self.url,
-                    {
-                        "GITHUB_REPOSITORY": github_repository,
-                        "zip_configuration": SimpleUploadedFile(
-                            "test_sample.zip",
-                            b"Dummy File Content",
-                            content_type="application/zip",
-                        ),
-                    },
-                    format="multipart",
-                )
-
+            response = self.client.post(
+                self.url,
+                {
+                    "GITHUB_REPOSITORY": github_repository,
+                    "zip_configuration": test_zip_multi_splits_2,
+                },
+                format="multipart",
+            )
         self.assertEqual(response.status_code, 200)
 
         cps_select_queries = [
@@ -8609,26 +9074,20 @@ class ValidateChallengeTest(APITestCase):  # pylint: disable=attribute-defined-o
             kwargs={"challenge_host_team_pk": self.challenge_host_team.pk},
         )
 
-        with mock.patch("challenges.views.requests.get") as m:
-            resp = mock.Mock()
-            resp.content = self.test_zip_file.read()
-            resp.status_code = 200
-            m.return_value = resp
-            response = self.client.post(
-                self.url,
-                {
-                    "GITHUB_REPOSITORY": "https://github.com/yourusername/repository",  # noqa: C0301
-                    "GITHUB_BRANCH_NAME": "refs/heads/challenge",
-                    "zip_configuration": self.input_zip_file,
-                },
-                format="multipart",
-            )
-            expected = {
-                "Success": "The challenge config has been validated successfully"  # noqa: C0301
-            }
-
-            self.assertEqual(response.status_code, 200)
-            self.assertEqual(response.json(), expected)
+        response = self.client.post(
+            self.url,
+            {
+                "GITHUB_REPOSITORY": "https://github.com/yourusername/repository",  # noqa: C0301
+                "GITHUB_BRANCH_NAME": "refs/heads/challenge",
+                "zip_configuration": self.test_zip_file,
+            },
+            format="multipart",
+        )
+        expected = {
+            "Success": "The challenge config has been validated successfully"  # noqa: C0301
+        }
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), expected)
 
     def test_validate_challenge_using_failure(self):
         self.maxDiff = None  # pylint: disable=attribute-defined-outside-init
@@ -8637,43 +9096,36 @@ class ValidateChallengeTest(APITestCase):  # pylint: disable=attribute-defined-o
             kwargs={"challenge_host_team_pk": self.challenge_host_team.pk},
         )
 
-        with mock.patch("challenges.views.requests.get") as m:
-            resp = mock.Mock()
-            resp.content = self.test_zip_incorrect_file.read()
-            resp.status_code = 200
-
-            m.return_value = resp
-            response = self.client.post(
-                self.url,
-                {
-                    "GITHUB_REPOSITORY": "https://github.com/yourusername/repository",  # noqa: C0301
-                    "zip_configuration": self.input_zip_file,
-                },
-                format="multipart",
-            )
-            expected = {
-                "error": "Please add the challenge title\n"
-                "Please add the challenge description\n"
-                "Please add the evaluation details\n"
-                "Please add the terms and conditions.\n"
-                "Please add the submission guidelines.\n"
-                "ERROR: There is no key for the evaluation script in the YAML file. Please add it and then try again!\n"  # noqa: C0301
-                "ERROR: Please add the start_date and end_date.\n"  # noqa: C0301
-                "ERROR: The 'default_order_by' value 'aa' in the schema for the leaderboard with ID: 1 is not a valid label.\n"  # noqa: C0301
-                "ERROR: No codename found for the challenge phase. Please add a codename and try again!\n"  # noqa: C0301
-                " ERROR: There is no key for description in phase Dev Phase.\n"  # noqa: C0301
-                "ERROR: Please add the start_date and end_date in challenge phase 1.\n"  # noqa: C0301
-                "ERROR: Please enter the following fields for the submission meta attribute in challenge phase 1: description, type\n"  # noqa: C0301
-                "ERROR: Challenge phase 1 has the following schema errors:\n"  # noqa: C0301
-                " {'description': [ErrorDetail(string='This field is required.', code='required')], 'max_submissions_per_month': [ErrorDetail(string='This field may not be null.', code='null')]}\n"  # noqa: C0301
-                "ERROR: Invalid leaderboard id 1 found in challenge phase split 1.\n"  # noqa: C0301
-                "ERROR: Invalid phased id 1 found in challenge phase split 1.\n"  # noqa: C0301
-                "ERROR: Invalid leaderboard id 1 found in challenge phase split 2.\n"  # noqa: C0301
-                "ERROR: Invalid leaderboard id 1 found in challenge phase split 3."  # noqa: C0301
-            }
-
-            self.assertEqual(response.status_code, 400)
-            self.assertEqual(response.json(), expected)
+        response = self.client.post(
+            self.url,
+            {
+                "GITHUB_REPOSITORY": "https://github.com/yourusername/repository",  # noqa: C0301
+                "zip_configuration": self.test_zip_incorrect_file,
+            },
+            format="multipart",
+        )
+        expected = {
+            "error": "Please add the challenge title\n"
+            "Please add the challenge description\n"
+            "Please add the evaluation details\n"
+            "Please add the terms and conditions.\n"
+            "Please add the submission guidelines.\n"
+            "ERROR: There is no key for the evaluation script in the YAML file. Please add it and then try again!\n"  # noqa: C0301
+            "ERROR: Please add the start_date and end_date.\n"  # noqa: C0301
+            "ERROR: The 'default_order_by' value 'aa' in the schema for the leaderboard with ID: 1 is not a valid label.\n"  # noqa: C0301
+            "ERROR: No codename found for the challenge phase. Please add a codename and try again!\n"  # noqa: C0301
+            " ERROR: There is no key for description in phase Dev Phase.\n"  # noqa: C0301
+            "ERROR: Please add the start_date and end_date in challenge phase 1.\n"  # noqa: C0301
+            "ERROR: Please enter the following fields for the submission meta attribute in challenge phase 1: description, type\n"  # noqa: C0301
+            "ERROR: Challenge phase 1 has the following schema errors:\n"  # noqa: C0301
+            " {'description': [ErrorDetail(string='This field is required.', code='required')], 'max_submissions_per_month': [ErrorDetail(string='This field may not be null.', code='null')]}\n"  # noqa: C0301
+            "ERROR: Invalid leaderboard id 1 found in challenge phase split 1.\n"  # noqa: C0301
+            "ERROR: Invalid phased id 1 found in challenge phase split 1.\n"  # noqa: C0301
+            "ERROR: Invalid leaderboard id 1 found in challenge phase split 2.\n"  # noqa: C0301
+            "ERROR: Invalid leaderboard id 1 found in challenge phase split 3."  # noqa: C0301
+        }
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.json(), expected)
 
 
 class TestLeaderboardData(BaseAPITestClass):
@@ -8919,6 +9371,42 @@ class TestUpdateChallengeAttributes(BaseAPITestClass):
 
 
 class UpdateEvaluationModuleErrorTest(BaseAPITestClass):
+    def reserve_worker_recovery(self, client):
+        value = str(uuid4())
+        identity = mock.patch.dict(
+            os.environ, WORKER_RECOVERY_AUTH_TOKEN=value
+        )
+        identity.start()
+        self.addCleanup(identity.stop)
+        header = f"Bearer {value}"
+        client.credentials(HTTP_AUTHORIZATION=header)
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            task_def_arn="original"
+        )
+        recovery_id = str(uuid4())
+        reservation = client.patch(
+            self.url,
+            {
+                "recovery_id": recovery_id,
+                "source_task_def_arn": "original",
+                "remaining_ms": 60000,
+            },
+            format="json",
+        )
+        self.assertEqual(reservation.status_code, status.HTTP_200_OK)
+        proposal = client.patch(
+            self.url,
+            {
+                "recovery_id": recovery_id,
+                "proposed_task_def_arn": self.replacement,
+            },
+            format="json",
+        )
+        self.assertEqual(proposal.status_code, status.HTTP_200_OK)
+        return recovery_id
+
+    replacement = "updated-definition"
+
     def setUp(self):
         super().setUp()
         self.url = reverse_lazy(
@@ -9034,10 +9522,11 @@ class UpdateEvaluationModuleErrorTest(BaseAPITestClass):
             response = client.patch(
                 self.url,
                 {
+                    "recovery_id": self.reserve_worker_recovery(client),
                     "evaluation_module_error": "OOM auto-retry: 2048 -> 3072 MB",
                     "worker_memory": 3072,
                     "worker_cpu_cores": 512,
-                    "task_def_arn": "arn:aws:ecs:us-east-1:123:task-def/worker:2",
+                    "task_def_arn": self.replacement,
                 },
                 format="json",
             )
@@ -9048,7 +9537,7 @@ class UpdateEvaluationModuleErrorTest(BaseAPITestClass):
         self.assertEqual(self.challenge.worker_cpu_cores, 512)
         self.assertEqual(
             self.challenge.task_def_arn,
-            "arn:aws:ecs:us-east-1:123:task-def/worker:2",
+            self.replacement,
         )
 
     def test_partial_worker_config_update(self):
@@ -9401,6 +9890,48 @@ class OnDemandFallbackAPITest(BaseAPITestClass):
             response = client.get(url, format="json")
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         return response.data
+
+    @override_settings(
+        CACHES={
+            "default": {
+                "BACKEND": "django.core.cache.backends.locmem.LocMemCache"
+            }
+        }
+    )
+    def test_worker_learns_when_the_spot_quota_refuses_launches(self):
+        from challenges.aws_utils import record_spot_launch_failures
+
+        cache.clear()
+        self.assertIsNone(self._get("queue", "SPOT")["spot_quota_exceeded"])
+
+        record_spot_launch_failures(
+            self.challenge.pk,
+            {
+                "reason": "MaxSpotInstanceCountExceeded - Max spot instance "
+                "count exceeded.",
+                "error_codes": ["MaxSpotInstanceCountExceeded"],
+                "quota_refused": True,
+                "quota_reason": "MaxSpotInstanceCountExceeded - Max spot "
+                "instance count exceeded.",
+            },
+            timezone.now(),
+        )
+
+        self.assertIn(
+            "MaxSpotInstanceCountExceeded",
+            self._get("queue", "SPOT")["spot_quota_exceeded"],
+        )
+
+    def test_the_queue_is_served_when_the_quota_record_cannot_be_read(self):
+        # The rest of the response does not depend on it.
+        with mock.patch(
+            "challenges.aws_utils.cache"
+        ) as quota_cache, mock.patch("challenges.aws_utils.logger"):
+            quota_cache.get.side_effect = ValueError("unpickling failed")
+            data = self._get("queue", "SPOT")
+
+        self.assertIsNone(data["spot_quota_exceeded"])
+        self.assertTrue(data["on_demand_fallback"])
 
     def test_meta_names_the_fallback_nodegroup_of_a_spot_challenge(self):
         data = self._get("meta", "SPOT")
@@ -9896,7 +10427,109 @@ class ClearChallengeWorkerStateAPITest(BaseAPITestClass):
             response = self._client_with_auth().post(url, {}, format="json")
         self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
 
-    def test_clears_workers_and_task_def_arn(self):
+    @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_confirmed_cleanup_normalizes_a_null_revision(self, client):
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(
+            queue="example",
+            workers=None,
+            task_def_arn=None,
+            end_date=timezone.now() - timedelta(days=1),
+        )
+        client.return_value.describe_services.return_value = {
+            "failures": [{"reason": "MISSING"}]
+        }
+        with mock.patch(
+            "challenges.views._authenticate_lambda_request", return_value=None
+        ):
+            response = self.client.post(self.url, {}, format="json")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data["task_def_arn"], "")
+        self.assertEqual(rows.get().task_def_arn, "")
+
+    @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_expired_cleanup_preserves_an_active_dormant_definition(
+        self, client
+    ):
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(
+            queue="example",
+            workers=0,
+            end_date=timezone.now() - timedelta(hours=1),
+        )
+        ecs = client.return_value
+        ecs.describe_services.return_value = {
+            "failures": [{"reason": "MISSING"}]
+        }
+        ecs.describe_task_definition.return_value = {
+            "taskDefinition": {
+                "status": "ACTIVE",
+                "taskDefinitionArn": self.challenge.task_def_arn,
+            }
+        }
+        with mock.patch(
+            "challenges.views._authenticate_lambda_request", return_value=None
+        ):
+            self.assertEqual(
+                self.client.post(self.url, {}, format="json").status_code, 409
+            )
+        current = rows.get()
+        self.assertEqual(current.workers, 0)
+        self.assertEqual(current.task_def_arn, self.challenge.task_def_arn)
+
+    @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_renewal_accepts_exact_service_teardown_and_repeated_delivery(
+        self, client
+    ):
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(
+            queue="example", end_date=timezone.now() + timedelta(hours=1)
+        )
+        ecs = client.return_value
+        ecs.describe_services.side_effect = [
+            {
+                "services": [
+                    {
+                        "status": "INACTIVE",
+                        "taskDefinition": self.challenge.task_def_arn,
+                    }
+                ]
+            },
+            {"failures": [{"reason": "MISSING"}]},
+        ]
+        ecs.describe_task_definition.side_effect = RuntimeError(
+            "no remaining references"
+        )
+        with mock.patch(
+            "challenges.views._authenticate_lambda_request", return_value=None
+        ):
+            self.assertEqual(
+                self.client.post(self.url, {}, format="json").status_code, 200
+            )
+            with mock.patch.object(Challenge, "save") as save:
+                self.assertEqual(
+                    self.client.post(self.url, {}, format="json").status_code,
+                    200,
+                )
+                save.assert_not_called()
+        ecs.describe_task_definition.assert_not_called()
+        self.assertIsNone(rows.get().workers)
+        self.assertEqual(rows.get().task_def_arn, "")
+
+    @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_clears_workers_and_task_def_arn(self, client):
+        Challenge.objects.filter(pk=self.challenge.pk).update(
+            end_date=timezone.now() - timedelta(hours=1), queue="example"
+        )
+        client.return_value.describe_services.return_value = {
+            "failures": [{"reason": "MISSING"}]
+        }
+        client.return_value.describe_task_definition.return_value = {
+            "taskDefinition": {
+                "status": "INACTIVE",
+                "taskDefinitionArn": self.challenge.task_def_arn,
+            }
+        }
         with mock.patch.dict(
             os.environ, {"LAMBDA_AUTH_TOKEN": self.auth_token}
         ):
@@ -9910,3 +10543,82 @@ class ClearChallengeWorkerStateAPITest(BaseAPITestClass):
         self.challenge.refresh_from_db()
         self.assertIsNone(self.challenge.workers)
         self.assertEqual(self.challenge.task_def_arn, "")
+
+    @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_cleanup_cannot_clear_a_live_or_renewed_service(self, client):
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(
+            queue="example", end_date=timezone.now() + timedelta(hours=1)
+        )
+        service = client.return_value.describe_services
+        service.return_value = {"failures": [{"reason": "MISSING"}]}
+        client.return_value.describe_task_definition.return_value = {
+            "taskDefinition": {
+                "status": "ACTIVE",
+                "taskDefinitionArn": self.challenge.task_def_arn,
+            }
+        }
+        with mock.patch.dict(os.environ, LAMBDA_AUTH_TOKEN=self.auth_token):
+            api = self._client_with_auth()
+            self.assertEqual(
+                api.post(self.url, {}, format="json").status_code, 409
+            )
+            service.assert_called_once()
+            service.reset_mock()
+            rows.update(end_date=timezone.now() - timedelta(hours=1))
+            service.side_effect = [
+                {
+                    "services": [
+                        {
+                            "status": "ACTIVE",
+                            "taskDefinition": self.challenge.task_def_arn,
+                        }
+                    ]
+                },
+                {
+                    "services": [
+                        {"status": "DRAINING", "taskDefinition": "previous"}
+                    ]
+                },
+                {"failures": [{"reason": "UNKNOWN"}]},
+                RuntimeError("unavailable"),
+            ]
+            for _ in range(4):
+                self.assertEqual(
+                    api.post(self.url, {}, format="json").status_code, 409
+                )
+            self.assertEqual(service.call_count, 4)
+        current = rows.get()
+        self.assertEqual(current.workers, 2)
+        self.assertEqual(current.task_def_arn, self.challenge.task_def_arn)
+
+    @mock.patch("challenges.aws_utils.get_boto3_client")
+    def test_renewal_can_rebuild_only_after_the_exact_old_definition_retired(
+        self, client
+    ):
+        rows = Challenge.objects.filter(pk=self.challenge.pk)
+        rows.update(
+            queue="example", end_date=timezone.now() + timedelta(days=1)
+        )
+        ecs = client.return_value
+        ecs.describe_services.return_value = {
+            "failures": [{"reason": "MISSING"}]
+        }
+        definition = {"status": "INACTIVE", "taskDefinitionArn": "previous"}
+        ecs.describe_task_definition.return_value = {
+            "taskDefinition": definition
+        }
+        with mock.patch(
+            "challenges.views._authenticate_lambda_request", return_value=None
+        ):
+            self.assertEqual(
+                self.client.post(self.url, {}, format="json").status_code, 409
+            )
+            self.assertEqual(rows.get().workers, 2)
+            definition["taskDefinitionArn"] = self.challenge.task_def_arn
+            self.assertEqual(
+                self.client.post(self.url, {}, format="json").status_code, 200
+            )
+        current = rows.get()
+        self.assertIsNone(current.workers)
+        self.assertEqual(current.task_def_arn, "")

@@ -34,17 +34,20 @@ class CeleryBeatScheduleTest(SimpleTestCase):
             {
                 "jobs.tasks.fail_stale_code_upload_submissions",
                 "jobs.tasks.queue_pending_scoring_messages",
+                "jobs.tasks.retry_pending_challenge_updates",
             },
             self.scheduled_tasks(),
         )
 
-    def test_tasks_awaiting_review_are_not_scheduled(self):
-        self.assertFalse(
-            {
-                "accounts.tasks.deactivate_stale_bounced_accounts",
-                "scout.tasks.send_daily_outreach",
-            }
-            & self.scheduled_tasks()
+    def test_the_spot_launch_alert_is_scheduled(self):
+        self.assertIn(
+            "jobs.tasks.alert_on_failed_spot_launches", self.scheduled_tasks()
+        )
+
+    def test_task_awaiting_review_is_not_scheduled(self):
+        self.assertNotIn(
+            "accounts.tasks.deactivate_stale_bounced_accounts",
+            self.scheduled_tasks(),
         )
 
     def test_the_production_worker_runs_beat(self):

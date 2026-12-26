@@ -11,12 +11,11 @@ from base.utils import (
     mock_if_non_prod_aws,
     send_email,
 )
-from botocore.exceptions import ClientError
+from botocore.exceptions import ClientError, ParamValidationError
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.core.files.base import ContentFile
 from django.core.validators import EmailValidator
-from moto import mock_ecr, mock_sts
 from participants.models import ParticipantTeam
 
 from .models import (
@@ -147,39 +146,56 @@ def get_leaderboard_modification_error(request, leaderboard_pk):
     """
     Return a 401 Response if the user cannot modify the given leaderboard.
     """
-    from hosts.models import ChallengeHost
-    from hosts.utils import is_user_a_host_of_challenge
-    from rest_framework import status
-    from rest_framework.response import Response
+    return get_challenge_host_required_error(
+        request
+    ) or get_phase_splits_modification_error(
+        request, leaderboard_id=leaderboard_pk
+    )
 
-    if not ChallengeHost.objects.filter(
-        user=request.user,
-        status__in=[ChallengeHost.ACCEPTED, ChallengeHost.SELF],
-    ).exists():
-        return Response(
-            {
-                "error": "Sorry, you are not authorized to perform this operation!"
-            },
-            status=status.HTTP_401_UNAUTHORIZED,
-        )
 
+def get_dataset_split_modification_error(request, dataset_split_pk):
+    """
+    Return a 401 Response if the user cannot modify the given dataset split.
+    """
+    return get_challenge_host_required_error(
+        request
+    ) or get_phase_splits_modification_error(
+        request, dataset_split_id=dataset_split_pk
+    )
+
+
+def get_phase_splits_modification_error(request, **filters):
+    """
+    Return a 401 Response unless the user is a host of every challenge that
+    has a phase split matching the filters.
+    """
     challenge_ids = (
-        ChallengePhaseSplit.objects.filter(leaderboard_id=leaderboard_pk)
+        ChallengePhaseSplit.objects.filter(**filters)
         .values_list("challenge_phase__challenge_id", flat=True)
         .distinct()
     )
-
-    if not challenge_ids:
-        return None
-
     for challenge_id in challenge_ids:
-        if is_user_a_host_of_challenge(request.user, challenge_id):
-            return None
+        host_error = get_challenge_modification_error(request, challenge_id)
+        if host_error:
+            return host_error
+    return None
 
-    return Response(
-        {"error": "Sorry, you are not authorized to perform this operation!"},
-        status=status.HTTP_401_UNAUTHORIZED,
+
+def get_phase_split_links_error(request, validated_data):
+    """
+    Return a 401 Response if a phase split would link to another host's
+    challenge phase, leaderboard or dataset split.
+    """
+    phase = validated_data.get("challenge_phase")
+    host_error = phase and get_challenge_modification_error(
+        request, phase.challenge_id
     )
+    for field in ("leaderboard", "dataset_split"):
+        if not host_error and field in validated_data:
+            host_error = get_phase_splits_modification_error(
+                request, **{field: validated_data[field]}
+            )
+    return host_error
 
 
 get_challenge_model = get_model_object(Challenge)
@@ -193,6 +209,19 @@ get_dataset_split_model = get_model_object(DatasetSplit)
 get_challenge_phase_split_model = get_model_object(ChallengePhaseSplit)
 
 get_participant_model = get_model_object(ParticipantTeam)
+
+
+def can_read_phase(user, challenge_phase):
+    """
+    Return whether the user may read the phase. A phase that is not public is
+    only for the challenge's hosts and EvalAI staff, so views answer everyone
+    else as if it did not exist.
+    """
+    from hosts.utils import is_user_a_staff_or_host
+
+    return challenge_phase.is_public or is_user_a_staff_or_host(
+        user, challenge_phase.challenge_id
+    )
 
 
 def get_missing_keys_from_dict(dictionary, keys):
@@ -332,7 +361,12 @@ def generate_presigned_url(file_key_on_s3, challenge_pk):
 
 
 def generate_presigned_url_for_multipart_upload(
-    file_key_on_s3, challenge_pk, num_parts, s3_tags=None
+    file_key_on_s3,
+    challenge_pk,
+    num_parts,
+    s3_tags=None,
+    *,
+    upload_marker=None,
 ):
     """
     Function to get the presigned urls to upload a file to s3 in chunks
@@ -353,6 +387,10 @@ def generate_presigned_url_for_multipart_upload(
             "Bucket": aws_keys["AWS_STORAGE_BUCKET_NAME"],
             "Key": file_key_on_s3,
         }
+        if upload_marker:
+            create_multipart_upload_kwargs["Metadata"] = {
+                "evalai-upload": str(upload_marker)
+            }
         if s3_tags:
             from jobs.s3_retention import encode_s3_tagging
 
@@ -388,7 +426,7 @@ def generate_presigned_url_for_multipart_upload(
 
 
 def complete_s3_multipart_file_upload(
-    parts, upload_id, file_key_on_s3, challenge_pk
+    parts, upload_id, file_key_on_s3, challenge_pk, *, upload_marker=None
 ):
     """
     Function to complete the multipart upload of s3 files using presigned urls
@@ -407,12 +445,55 @@ def complete_s3_multipart_file_upload(
         aws_keys = get_aws_credentials_for_challenge(challenge_pk)
 
         s3 = get_boto3_client("s3", aws_keys)
-        response_data = s3.complete_multipart_upload(
-            Bucket=aws_keys["AWS_STORAGE_BUCKET_NAME"],
-            Key=file_key_on_s3,
-            MultipartUpload={"Parts": parts},
-            UploadId=upload_id,
-        )
+        location = {
+            "Bucket": aws_keys["AWS_STORAGE_BUCKET_NAME"],
+            "Key": file_key_on_s3,
+        }
+        try:
+            response_data = s3.complete_multipart_upload(
+                **location,
+                MultipartUpload={"Parts": parts},
+                UploadId=upload_id,
+            )
+        except (ClientError, ParamValidationError) as exc:
+            if not upload_marker:
+                raise
+            code = getattr(exc, "response", {}).get("Error", {}).get("Code")
+            if isinstance(exc, ParamValidationError) or code in {
+                "InvalidPart",
+                "InvalidPartOrder",
+                "EntityTooSmall",
+                "InvalidArgument",
+                "BadDigest",
+            }:
+                return {
+                    "error": "Invalid upload parts.",
+                    "invalid_parts": True,
+                }
+            if code != "NoSuchUpload":
+                raise
+            # S3 preserves initiation metadata on the completed object. The
+            # placeholder and other uploads at this key lack this marker.
+            try:
+                completed = s3.head_object(**location)
+            except ClientError as missing:
+                if missing.response.get("Error", {}).get("Code") not in {
+                    "404",
+                    "NotFound",
+                    "NoSuchKey",
+                }:
+                    raise
+                completed = {}
+            if (
+                completed.get("Metadata", {}).get("evalai-upload")
+                != str(upload_marker)
+                or completed.get("ContentLength", 0) <= 0
+            ):
+                return {
+                    "error": "Upload missing. Cancel this pending submission before starting a new upload.",
+                    "missing_upload": True,
+                }
+            return {}
     except Exception:
         logger.error("Could not complete multipart upload")
         response_data = {"error": "Could not fetch presigned urls."}
@@ -524,8 +605,8 @@ def create_federated_user(name, repository, aws_keys):
     return response
 
 
-@mock_if_non_prod_aws(mock_ecr)
-@mock_if_non_prod_aws(mock_sts)
+@mock_if_non_prod_aws("mock_ecr")
+@mock_if_non_prod_aws("mock_sts")
 def get_aws_credentials_for_submission(challenge, participant_team):
     """
     Method to generate AWS Credentails for CLI's Push

@@ -77,7 +77,9 @@ WORKDIR /code
 COPY requirements/ /code/requirements/
 
 # PyJWT>=2.10 requires Python 3.9+; pin a 3.8-compatible release for worker builds.
-RUN sed -i 's/^PyJWT==.*/PyJWT==2.9.0/' /code/requirements/common.txt
+# Pillow>=11 requires Python 3.9+; 10.4.0 is the last release for 3.8.
+RUN sed -i 's/^PyJWT==.*/PyJWT==2.9.0/' /code/requirements/common.txt && \
+    sed -i 's/^Pillow==.*/Pillow==10.4.0/' /code/requirements/common.txt
 
 # Install Python dependencies with BuildKit cache mount
 RUN --mount=type=cache,target=/root/.cache/pip \
@@ -107,6 +109,12 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONDONTWRITEBYTECODE=1
+
+# The base image is a fixed release, so its system packages age. Install Debian's
+# security updates for them on every build.
+RUN apt-get update && \
+    apt-get upgrade -y --no-install-recommends && \
+    rm -rf /var/lib/apt/lists/*
 
 # Install runtime dependencies (apt-get handles multi-arch automatically)
 # Note: We copy OpenCV libs from builder to avoid python3-opencv dependency issues
@@ -175,5 +183,14 @@ COPY middleware/ /code/middleware/
 COPY settings/ /code/settings/
 COPY requirements/ /code/requirements/
 RUN test -x /usr/bin/setpriv
+
+# Amazon's public certificates, so the database gets the password only after it
+# proves who it is. If Amazon changes the file the build stops: check the new
+# file, then update the checksum in all three worker images and docker/prod/django.
+# --chmod also applies to a folder that ADD creates, so this is not in one.
+ADD --checksum=sha256:b1711d12bae51838581281e23b6cb97b1074016873b4dafc80ed14002462dd77 --chmod=0444 \
+    https://truststore.pki.rds.amazonaws.com/us-east-1/us-east-1-bundle.pem \
+    /etc/evalai-rds-ca.pem
+ENV RDS_SSL_ROOT_CERT=/etc/evalai-rds-ca.pem
 
 CMD ["python", "-m", "scripts.workers.submission_worker"]

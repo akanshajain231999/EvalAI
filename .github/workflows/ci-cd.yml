@@ -1,32 +1,16 @@
 name: ci-cd
 
-on:
-  # Scoped to integration branches only — feature-branch pushes are covered by
-  # the pull_request event, preventing a double-trigger on same-repo PRs.
+# Keep all PRs eligible for validation and downstream coverage.
+'on':
   push:
-    branches:
-      - master
-      - staging
-      - production
+    branches: [staging, production]
   pull_request:
-  workflow_dispatch:
-    inputs:
-      deployment_environment_name:
-        description: "Deployment environment to target (staging or production)"
-        required: true
-        type: choice
-        options:
-          - staging
-          - production
-        default: staging
-      run_deployment_in_dry_mode:
-        description: "Validate deployment access without updating remote services"
-        required: true
-        type: boolean
-        default: true
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ci-cd-${{ github.ref }}
+  group: evalai-validation-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -47,7 +31,6 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      actions: write # BuildKit GHA cache (type=gha) export
     env:
       COMPOSE_FILE: docker-compose.yml:docker/docker-compose.ci-cache.yml
 
@@ -60,9 +43,6 @@ jobs:
 
       - name: Set up CI environment
         uses: ./.github/actions/ci-setup
-        with:
-          docker-username: ${{ secrets.DOCKER_USERNAME }}
-          docker-password: ${{ secrets.DOCKER_PASSWORD }}
 
       - name: Run code quality checks
         run: |
@@ -102,7 +82,6 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      actions: write # artifacts + BuildKit GHA cache export
     env:
       COMPOSE_FILE: docker-compose.yml:docker/docker-compose.ci-cache.yml
 
@@ -115,9 +94,6 @@ jobs:
 
       - name: Set up CI environment
         uses: ./.github/actions/ci-setup
-        with:
-          docker-username: ${{ secrets.DOCKER_USERNAME }}
-          docker-password: ${{ secrets.DOCKER_PASSWORD }}
 
       - name: Run backend tests
         run: |
@@ -144,7 +120,6 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      actions: write # artifacts + BuildKit GHA cache export
     env:
       COMPOSE_FILE: docker-compose.yml:docker/docker-compose.ci-cache.yml
 
@@ -157,9 +132,6 @@ jobs:
 
       - name: Set up CI environment
         uses: ./.github/actions/ci-setup
-        with:
-          docker-username: ${{ secrets.DOCKER_USERNAME }}
-          docker-password: ${{ secrets.DOCKER_PASSWORD }}
 
       - name: Run frontend build and tests
         env:
@@ -204,6 +176,8 @@ jobs:
             fi
             echo "=== Building frontend (staging) ==="
             gulp staging
+            echo "=== Building frontend (production) ==="
+            gulp production
             if [ ! -f coverage/frontend/lcov.info ]; then
               echo "=== Missing coverage/frontend/lcov.info after build (required for Codecov) ==="
               ls -laR coverage 2>/dev/null || true
@@ -225,197 +199,253 @@ jobs:
             coverage/frontend/lcov.info
           if-no-files-found: error
 
-  package_and_deploy_services:
-    name: Package and Deploy Services
+  # Each image on its own machine, so that they build at the same time. The build
+  # runs before the job signs in to AWS, so nothing it downloads can use that.
+  images:
+    name: Image (${{ matrix.image }})
+    needs: [code_quality, test_backend, test_frontend]
+    if: >-
+      success() &&
+      needs.code_quality.result == 'success' &&
+      needs.test_backend.result == 'success' &&
+      needs.test_frontend.result == 'success' &&
+      github.repository == 'Cloud-CV/EvalAI' &&
+      github.event_name == 'push' &&
+      github.ref_protected &&
+      !github.event.deleted &&
+      (github.ref == 'refs/heads/staging' && vars.STAGING_RELEASE_ROLE_ARN != '' ||
+      github.ref == 'refs/heads/production' && vars.PRODUCTION_RELEASE_ROLE_ARN != '')
+    strategy:
+      matrix:
+        include:
+          - {image: backend, file: webapp/runtime/Dockerfile}
+          - {image: frontend, file: webapp/deploy/Web.Dockerfile}
+          - {image: worker-py3.7, file: docker/prod/worker_py3_7/Dockerfile}
+          - {image: worker-py3.8, file: docker/prod/worker_py3_8/Dockerfile}
+          - {image: worker-py3.9, file: docker/prod/worker_py3_9/Dockerfile}
+          - {image: code-upload-worker, file: docker/prod/code-upload-worker/Dockerfile}
     runs-on: ubuntu-24.04
-    needs:
-      - code_quality
-      - test_backend
-      - test_frontend
+    timeout-minutes: 45
+    env:
+      # staging or production: the branch has the site's name.
+      SITE: ${{ github.ref_name }}
     permissions:
       contents: read
       id-token: write
-    if: >
-      (github.event_name == 'push' && (github.ref_name == 'staging' || github.ref_name == 'production')) ||
-      (github.event_name == 'workflow_dispatch' && (github.event.inputs.deployment_environment_name == 'staging' || github.event.inputs.deployment_environment_name == 'production'))
-    environment: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.deployment_environment_name || github.ref_name }}
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Determine deployment context
-        id: deployment_context
-        run: |
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            echo "deployment_environment_name=${{ github.event.inputs.deployment_environment_name }}" >> "$GITHUB_OUTPUT"
-            echo "run_deployment_in_dry_mode=${{ github.event.inputs.run_deployment_in_dry_mode }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "deployment_environment_name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-            echo "run_deployment_in_dry_mode=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Validate required deployment configuration
-        env:
-          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
-          AWS_REGION: ${{ secrets.AWS_REGION }}
-          AWS_OIDC_DEPLOYMENT_ROLE_ARN: ${{ secrets.AWS_OIDC_DEPLOYMENT_ROLE_ARN }}
-          DEPLOYMENT_INSTANCE_ID: ${{ secrets.DEPLOYMENT_INSTANCE_ID }}
-          DEPLOYMENT_SSH_PRIVATE_KEY: ${{ secrets.DEPLOYMENT_SSH_PRIVATE_KEY }}
-          DEPLOYMENT_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOYMENT_SSH_KNOWN_HOSTS }}
-        run: |
-          required_variable_names=(
-            AWS_ACCOUNT_ID
-            AWS_REGION
-            AWS_OIDC_DEPLOYMENT_ROLE_ARN
-            DEPLOYMENT_INSTANCE_ID
-            DEPLOYMENT_SSH_PRIVATE_KEY
-            DEPLOYMENT_SSH_KNOWN_HOSTS
-          )
-
-          for required_variable_name in "${required_variable_names[@]}"; do
-            if [ -z "${!required_variable_name}" ]; then
-              echo "Required configuration '${required_variable_name}' is missing."
-              exit 1
-            fi
-          done
-
-      - name: Configure AWS credentials from OIDC role
-        uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ secrets.AWS_OIDC_DEPLOYMENT_ROLE_ARN }}
-          aws-region: ${{ secrets.AWS_REGION }}
+          persist-credentials: false
 
-      - name: Set up Python runtime
-        uses: actions/setup-python@v5
+      - name: Build
+        env:
+          FILE: ${{ matrix.file }}
+        run: |
+          docker build --file "$FILE" --tag release \
+            --build-arg "NODE_ENV=$SITE" --build-arg "EVALAI_GIT_REVISION=$GITHUB_SHA" .
+
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
-          python-version: ${{ env.PYTHON_RUNTIME_VERSION }}
-          cache: pip
+          role-to-assume: ${{ github.ref == 'refs/heads/production' && vars.PRODUCTION_RELEASE_ROLE_ARN || vars.STAGING_RELEASE_ROLE_ARN }}
+          role-session-name: evalai-${{ github.ref_name }}-image-${{ github.run_id }}
+          role-duration-seconds: 900
+          aws-region: us-east-1
+          mask-aws-account-id: true
+          unset-current-credentials: true
 
-      - name: Install deployment dependencies
-        run: |
-          pip install --upgrade pip
-          pip install awscli=="${AWS_COMMAND_LINE_INTERFACE_VERSION}"
-
-      # deploy.sh tunnels SSH through Session Manager, which the AWS CLI drives
-      # through this plugin.
-      - name: Install Session Manager plugin
-        run: |
-          if ! command -v session-manager-plugin >/dev/null 2>&1; then
-            curl --fail --silent --show-error --location \
-              "https://s3.amazonaws.com/session-manager-downloads/plugin/latest/ubuntu_64bit/session-manager-plugin.deb" \
-              --output "$RUNNER_TEMP/session-manager-plugin.deb"
-            sudo dpkg -i "$RUNNER_TEMP/session-manager-plugin.deb"
-          fi
-          session-manager-plugin --version
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to Docker Hub
+      - name: Upload
+        shell: bash
         env:
-          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
-          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+          IMAGE: ${{ matrix.image }}
         run: |
-          if [ -n "${DOCKER_USERNAME}" ] && [ -n "${DOCKER_PASSWORD}" ]; then
-            echo "${DOCKER_PASSWORD}" | docker login -u "${DOCKER_USERNAME}" --password-stdin
-          else
-            echo "Skipping Docker Hub authentication (secrets not configured)."
+          set -euo pipefail
+          repository="evalai-$SITE-$IMAGE"
+          tag="release-${GITHUB_SHA:0:12}"
+          registry="$(aws sts get-caller-identity --query Account --output text).dkr.ecr.us-east-1.amazonaws.com"
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
+          # A tag cannot be used twice. Running a commit again keeps its first image.
+          if ! aws ecr describe-images --repository-name "$repository" --image-ids "imageTag=$tag" >/dev/null 2>&1; then
+            docker tag release "$registry/$repository:$tag"
+            docker push --quiet "$registry/$repository:$tag"
+          fi
+          # The website starts workers from this one. Production's workers get it from
+          # AWS instead, once the new release serves.
+          if [[ "$SITE" == staging && "$IMAGE" == *worker* ]]; then
+            docker tag release "$registry/$repository:latest"
+            docker push --quiet "$registry/$repository:latest"
           fi
 
-      - name: Prepare SSH key and known hosts
-        id: ssh_materials
+  # AWS does the work and turns staging off again. This job only starts it and
+  # reports how it went: see deploy/staging.
+  start_staging:
+    name: Turn on staging
+    needs: [images]
+    if: success() && github.ref == 'refs/heads/staging'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.STAGING_RELEASE_ROLE_ARN }}
+          role-session-name: evalai-staging-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 3600
+          aws-region: us-east-1
+          mask-aws-account-id: true
+          unset-current-credentials: true
+
+      - name: Start
+        id: start
+        shell: bash
         env:
-          DEPLOYMENT_SSH_PRIVATE_KEY: ${{ secrets.DEPLOYMENT_SSH_PRIVATE_KEY }}
-          DEPLOYMENT_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOYMENT_SSH_KNOWN_HOSTS }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          ssh_private_key_path="$RUNNER_TEMP/evalai_deployment_key"
-          known_hosts_path="$RUNNER_TEMP/evalai_known_hosts"
-
-          printf '%s\n' "$DEPLOYMENT_SSH_PRIVATE_KEY" > "$ssh_private_key_path"
-          chmod 600 "$ssh_private_key_path"
-
-          printf '%s\n' "$DEPLOYMENT_SSH_KNOWN_HOSTS" > "$known_hosts_path"
-          chmod 600 "$known_hosts_path"
-
-          echo "ssh_private_key_path=${ssh_private_key_path}" >> "$GITHUB_OUTPUT"
-          echo "known_hosts_path=${known_hosts_path}" >> "$GITHUB_OUTPUT"
-
-      - name: Package and deploy services
-        env:
-          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
-          AWS_REGION: ${{ secrets.AWS_REGION }}
-          DEPLOYMENT_BRANCH_NAME: ${{ steps.deployment_context.outputs.deployment_environment_name }}
-          CI_EVENT_NAME: ${{ github.event_name }}
-          IS_PULL_REQUEST_BUILD: "false"
-          DRY_RUN_DEPLOYMENT: ${{ steps.deployment_context.outputs.run_deployment_in_dry_mode }}
-          TARGET_INSTANCE_ID: ${{ secrets.DEPLOYMENT_INSTANCE_ID }}
-          SSH_PRIVATE_KEY_PATH: ${{ steps.ssh_materials.outputs.ssh_private_key_path }}
-          DEPLOY_SSH_KNOWN_HOSTS_PATH: ${{ steps.ssh_materials.outputs.known_hosts_path }}
-          COMPOSE_BAKE: true
-          DOCKER_BUILDKIT: 1
-        run: |
-          export COMMIT_ID="$(git rev-parse HEAD)"
-          bash ./scripts/deployment/push.sh
-          bash ./scripts/deployment/deploy.sh auto_deploy
-
-      # Deploying this Lambda by hand meant its code and its EventBridge sweep
-      # schedule could silently fall behind the repository: production ran a
-      # build with no sweep support and no sweep rule at all, so a single
-      # dropped event-driven invocation left a nodegroup running indefinitely
-      # with nothing to reconcile it.
-      - name: Deploy EKS node autoscale Lambda
-        env:
-          AWS_REGION: ${{ secrets.AWS_REGION }}
-          ENVIRONMENT: ${{ steps.deployment_context.outputs.deployment_environment_name }}
-          EVALAI_API_SERVER: ${{ secrets.EVALAI_API_SERVER }}
-          LAMBDA_AUTH_TOKEN: ${{ secrets.LAMBDA_AUTH_TOKEN }}
-          DRY_RUN_DEPLOYMENT: ${{ steps.deployment_context.outputs.run_deployment_in_dry_mode }}
-        run: |
-          function_name="evalai-${ENVIRONMENT}-auto-scale-eks-nodes"
-          rule_name="${function_name}-sweep"
-
-          if [ "${DRY_RUN_DEPLOYMENT}" = "true" ]; then
-            echo "Dry run: checking the autoscale Lambda and its sweep schedule."
-
-            if ! aws lambda get-function --region "${AWS_REGION}" \
-                --function-name "${function_name}" >/dev/null; then
-              echo "Autoscale Lambda '${function_name}' is missing." >&2
-              exit 1
-            fi
-
-            # Existence alone is too weak a check. A disabled rule matches
-            # nothing and never self-triggers on its schedule, and a target
-            # registered without the sweep input makes EventBridge invoke the
-            # Lambda with an empty event, which the handler rejects as a
-            # malformed single-challenge request. Either leaves autoscaling
-            # with no reconciliation while looking correctly configured.
-            if ! rule_state="$(aws events describe-rule \
-                --region "${AWS_REGION}" --name "${rule_name}" \
-                --query State --output text)"; then
-              echo "Sweep schedule '${rule_name}' is missing. Autoscaling has" >&2
-              echo "no reconciliation safety net until a real deployment runs." >&2
-              exit 1
-            fi
-
-            if [ "${rule_state}" != "ENABLED" ]; then
-              echo "Sweep schedule '${rule_name}' is ${rule_state}, so it never" >&2
-              echo "fires and no challenge is ever reconciled." >&2
-              exit 1
-            fi
-
-            sweep_input="$(aws events list-targets-by-rule \
-              --region "${AWS_REGION}" --rule "${rule_name}" \
-              --query "Targets[?Id=='1'].Input | [0]" --output text)"
-
-            if [ "${sweep_input}" != '{"sweep":true}' ]; then
-              echo "Sweep target input is '${sweep_input}', expected" >&2
-              echo "'{\"sweep\":true}'. The schedule would invoke the Lambda" >&2
-              echo "without asking it to sweep." >&2
-              exit 1
-            fi
-
+          set -euo pipefail
+          head_sha="$(gh api repos/Cloud-CV/EvalAI/git/ref/heads/staging --jq .object.sha)"
+          if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
+            echo "::warning::The staging branch has moved on. Not starting this older commit."
             exit 0
           fi
+          digest() {
+            aws ecr describe-images --repository-name "evalai-staging-$1" \
+              --image-ids "imageTag=release-${GITHUB_SHA:0:12}" \
+              --query 'imageDetails[0].imageDigest' --output text
+          }
+          backend="$(digest backend)"
+          frontend="$(digest frontend)"
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          run="$(aws stepfunctions start-execution \
+            --state-machine-arn "arn:aws:states:us-east-1:$account:stateMachine:evalai-staging-switch" \
+            --name "push-${GITHUB_SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --input "{\"turn\": \"on\", \"backend\": \"$backend\", \"frontend\": \"$frontend\"}" \
+            --query executionArn --output text)"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
 
-          bash ./scripts/lambda/deploy_auto_scale_eks_nodes_lambda.sh
+      - name: Wait until staging is on
+        id: wait
+        if: steps.start.outputs.run != ''
+        shell: bash
+        env:
+          RUN: ${{ steps.start.outputs.run }}
+        run: |
+          set -euo pipefail
+          show() {
+            aws stepfunctions describe-execution --execution-arn "$RUN" --query "$1" --output text
+          }
+          while true; do
+            case "$(show status)" in
+              RUNNING)
+                sleep 20
+                ;;
+              SUCCEEDED)
+                [[ "$(show output)" =~ T([0-9]{2}:[0-9]{2}) ]]
+                echo "Staging is on until ${BASH_REMATCH[1]} UTC: https://staging.eval.ai" | tee -a "$GITHUB_STEP_SUMMARY"
+                echo "To keep it longer, run the Staging timer workflow." >> "$GITHUB_STEP_SUMMARY"
+                echo "on=true" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+              ABORTED)
+                echo "::warning::A newer push took over, or someone turned staging off."
+                exit 0
+                ;;
+              *)
+                echo "::error::Staging did not start. What was created stays for 30 minutes, so that you can look."
+                show '[error, cause]' | tee -a "$GITHUB_STEP_SUMMARY"
+                exit 1
+                ;;
+            esac
+          done
+
+      - name: Open it from outside
+        if: steps.wait.outputs.on == 'true'
+        run: |
+          for path in / /api/health/; do
+            curl --fail --silent --show-error --output /dev/null --max-time 20 \
+              --retry 8 --retry-delay 15 --retry-all-errors "https://staging.eval.ai$path"
+          done
+
+  # AWS does the work here too: see deploy/production.
+  start_production:
+    name: Release to production
+    needs: [images]
+    if: success() && github.ref == 'refs/heads/production'
+    runs-on: ubuntu-24.04
+    # A release may take two hours, with the wait for an older one. Opening the
+    # site afterwards may take 15 minutes, if every page needs all its retries.
+    timeout-minutes: 145
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Sign in to AWS
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.PRODUCTION_RELEASE_ROLE_ARN }}
+          role-session-name: evalai-production-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 7500
+          aws-region: us-east-1
+          mask-aws-account-id: true
+          unset-current-credentials: true
+
+      - name: Start
+        id: start
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          head_sha="$(gh api repos/Cloud-CV/EvalAI/git/ref/heads/production --jq .object.sha)"
+          if [[ "$head_sha" != "$GITHUB_SHA" ]]; then
+            echo "::warning::The production branch has moved on. Not releasing this older commit."
+            exit 0
+          fi
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          run="$(aws stepfunctions start-execution \
+            --state-machine-arn "arn:aws:states:us-east-1:$account:stateMachine:evalai-production-release" \
+            --name "push-${GITHUB_SHA:0:12}-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --input "{\"release\": \"release-${GITHUB_SHA:0:12}\"}" \
+            --query executionArn --output text)"
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      - name: Wait until it serves
+        id: wait
+        if: steps.start.outputs.run != ''
+        shell: bash
+        env:
+          RUN: ${{ steps.start.outputs.run }}
+        run: |
+          set -euo pipefail
+          show() {
+            aws stepfunctions describe-execution --execution-arn "$RUN" --query "$1" --output text
+          }
+          while true; do
+            case "$(show status)" in
+              RUNNING)
+                sleep 20
+                ;;
+              SUCCEEDED)
+                echo "https://eval.ai runs release-${GITHUB_SHA:0:12}." | tee -a "$GITHUB_STEP_SUMMARY"
+                echo "Scoring workers get it when they are idle. An email says if one is busy for three days." >> "$GITHUB_STEP_SUMMARY"
+                echo "live=true" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+              *)
+                echo "::error::The release did not finish. The previous one normally keeps serving."
+                show '[error, cause]' | tee -a "$GITHUB_STEP_SUMMARY"
+                exit 1
+                ;;
+            esac
+          done
+
+      - name: Open it from outside
+        if: steps.wait.outputs.live == 'true'
+        run: |
+          for path in / /api/health/ /api/challenges/challenge/present/approved/public; do
+            curl --fail --silent --show-error --output /dev/null --max-time 20 \
+              --retry 8 --retry-delay 15 --retry-all-errors "https://eval.ai$path"
+          done

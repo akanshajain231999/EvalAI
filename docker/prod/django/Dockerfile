@@ -71,6 +71,12 @@ ENV PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONDONTWRITEBYTECODE=1
 
+# The base image is a fixed release, so its system packages age. Install Debian's
+# security updates for them on every build.
+RUN apt-get update && \
+    apt-get upgrade -y --no-install-recommends && \
+    rm -rf /var/lib/apt/lists/*
+
 # Install runtime dependencies (apt-get handles multi-arch automatically)
 # Add retry logic and --fix-missing to handle transient network issues
 # Fix any broken dependencies first (from partial installs)
@@ -110,6 +116,13 @@ ENV EVALAI_GIT_REVISION=${EVALAI_GIT_REVISION}
 # Copy installed packages from builder stage
 COPY --from=builder /usr/local/lib/python3.9/site-packages /usr/local/lib/python3.9/site-packages
 COPY --from=builder /usr/local/bin /usr/local/bin
+
+# Amazon's public certificates, for deploy/website/prepare_database.py. The
+# website's servers use the copy in their own image. The worker images have the
+# same line: change the checksum in all of them together.
+ADD --checksum=sha256:b1711d12bae51838581281e23b6cb97b1074016873b4dafc80ed14002462dd77 --chmod=0444 \
+    https://truststore.pki.rds.amazonaws.com/us-east-1/us-east-1-bundle.pem \
+    /etc/evalai-rds-ca.pem
 
 # Copy application code
 COPY . /code/
